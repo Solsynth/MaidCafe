@@ -225,6 +225,13 @@ type DaemonConfig struct {
 	// channel, so the daemon serves the operations the file manager and the
 	// editor need. Disabled by default.
 	Files FilesConfig `mapstructure:"files"`
+	// Agent is the opt-in coding-agent session module (`maidagent`) served
+	// over HTTP under /api/v1/agent. It discovers coding agents running in
+	// tmux on this host, streams their terminal output, forwards input and
+	// key presses, and serves the file helpers (upload, completion, preview)
+	// the GUI needs. Disabled by default: enabling it lets a credential holder
+	// type into the account's tmux panes and start agent processes.
+	Agent AgentConfig `mapstructure:"agent"`
 	// Compose governs the managed compose stacks: the registry of projects a
 	// scan assigned to this daemon, and where a scan looks for them.
 	Compose ComposeConfig `mapstructure:"compose"`
@@ -343,6 +350,38 @@ type TerminalConfig struct {
 	// this host's own listener, so a browser client can attach to a daemon
 	// behind NAT. Off by default.
 	Relay TerminalRelayConfig `mapstructure:"relay"`
+}
+
+// AgentConfig is the opt-in coding-agent module policy (`maidagent`).
+//
+// The module hooks coding-agent CLIs (codex, claude, antigravity, opencode,
+// pi, oh-my-pi) that run inside tmux on this host. It discovers panes, streams
+// their captured terminal output, accepts input and key presses, and offers
+// file helpers (path completion, preview, upload) scoped to a session's own
+// working directory. It can also start a new agent in a managed tmux session.
+type AgentConfig struct {
+	// Enabled turns the module on. Off by default: enabling it lets a
+	// credential holder type into the account's tmux panes and start agent
+	// processes.
+	Enabled bool `mapstructure:"enabled"`
+	// Secret is an optional dedicated credential. Empty accepts the terminal
+	// secret, and then metricsSecret, matching the terminal's fallback.
+	Secret string `mapstructure:"secret"`
+	// User runs tmux operations and started agents as this account through
+	// `sudo -H -u`. Empty uses the daemon's own account.
+	User string `mapstructure:"user"`
+	// Cwd is the default working directory for agents this daemon starts.
+	// Empty uses the target account's home directory.
+	Cwd string `mapstructure:"cwd"`
+	// AllowedAgents overrides the built-in agent catalog with this allowlist
+	// of agent ids. Empty allows every built-in agent.
+	AllowedAgents []string `mapstructure:"allowedAgents"`
+	// MaxSessions caps agent processes this daemon started that may run at
+	// once; 0 uses AgentDefaultMaxSessions.
+	MaxSessions int `mapstructure:"maxSessions"`
+	// CaptureInterval is how often a watched pane is captured for the event
+	// stream; 0 uses AgentDefaultCapture.
+	CaptureInterval time.Duration `mapstructure:"captureInterval"`
 }
 
 // TerminalRelayConfig is the cloud-relayed terminal policy. A relayed session
@@ -602,6 +641,14 @@ const (
 	TerminalDefaultMaxSessions = 2
 	TerminalMaxSessionsLimit   = 8
 
+	// Agent module bounds. MaxSessions caps agent processes this daemon starts
+	// itself; discovered tmux panes are always listed.
+	AgentDefaultMaxSessions = 8
+	AgentMaxSessionsLimit   = 32
+	AgentDefaultCapture     = 300 * time.Millisecond
+	AgentMinCapture         = 100 * time.Millisecond
+	AgentMaxCapture         = 5 * time.Second
+
 	// TerminalRelayDefaultPollWait is how long one cloud relay pickup
 	// long-poll holds before it returns empty, used when
 	// daemon.terminal.relay.pollWait is 0.
@@ -785,6 +832,39 @@ func normalizeFilesRoots() {
 	if changed {
 		viper.Set("daemon.files.roots", normalized)
 	}
+}
+
+// validateAgent checks the coding-agent module policy. Shape checks run even
+// when the module is disabled so a bad table fails loudly at startup.
+func validateAgent(cfg AgentConfig) error {
+	if cfg.Secret != "" && strings.ContainsAny(cfg.Secret, " \t\r\n") {
+		return fmt.Errorf("daemon.agent.secret must not contain whitespace")
+	}
+	if cfg.User != "" {
+		if _, err := user.Lookup(cfg.User); err != nil {
+			return fmt.Errorf("daemon.agent.user %q does not exist: %w", cfg.User, err)
+		}
+	}
+	if cfg.Cwd != "" && !filepath.IsAbs(cfg.Cwd) {
+		return fmt.Errorf("daemon.agent.cwd must be an absolute path")
+	}
+	if cfg.MaxSessions < 0 || cfg.MaxSessions > AgentMaxSessionsLimit {
+		return fmt.Errorf("daemon.agent.maxSessions must be between 1 and %d", AgentMaxSessionsLimit)
+	}
+	if cfg.CaptureInterval != 0 && (cfg.CaptureInterval < AgentMinCapture || cfg.CaptureInterval > AgentMaxCapture) {
+		return fmt.Errorf("daemon.agent.captureInterval must be between %s and %s", AgentMinCapture, AgentMaxCapture)
+	}
+	seen := make(map[string]struct{}, len(cfg.AllowedAgents))
+	for i, name := range cfg.AllowedAgents {
+		if !runtimeNamePattern.MatchString(name) {
+			return fmt.Errorf("daemon.agent.allowedAgents[%d] must match [a-z][a-z0-9_-]*", i)
+		}
+		if _, ok := seen[name]; ok {
+			return fmt.Errorf("daemon.agent.allowedAgents[%d] %q is duplicated", i, name)
+		}
+		seen[name] = struct{}{}
+	}
+	return nil
 }
 
 // validateFiles checks the opt-in file API policy. Shape and limits are
@@ -1015,6 +1095,13 @@ func Load(configPath string) (*Config, error) {
 	viper.SetDefault("daemon.terminal.relay.enabled", false)
 	viper.SetDefault("daemon.terminal.relay.users", []string{})
 	viper.SetDefault("daemon.terminal.relay.pollWait", TerminalRelayDefaultPollWait)
+	viper.SetDefault("daemon.agent.enabled", false)
+	viper.SetDefault("daemon.agent.secret", "")
+	viper.SetDefault("daemon.agent.user", "")
+	viper.SetDefault("daemon.agent.cwd", "")
+	viper.SetDefault("daemon.agent.allowedAgents", []string{})
+	viper.SetDefault("daemon.agent.maxSessions", AgentDefaultMaxSessions)
+	viper.SetDefault("daemon.agent.captureInterval", AgentDefaultCapture)
 	applyEnvAliases()
 	if configPath != "" {
 		if err := viper.ReadInConfig(); err != nil {
@@ -1726,6 +1813,9 @@ func (c *Config) ValidateDaemon() error {
 		return err
 	}
 	if err := validateFiles(c.Daemon.Files); err != nil {
+		return err
+	}
+	if err := validateAgent(c.Daemon.Agent); err != nil {
 		return err
 	}
 	if err := validateCompose(c.Daemon.Compose); err != nil {

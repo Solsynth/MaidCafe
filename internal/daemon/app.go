@@ -48,6 +48,10 @@ type App struct {
 	jobs            *jobRunner
 	terminal        *terminalManager
 	terminalRelay   *terminalRelay
+	// agent is the coding-agent session module (`maidagent`): discovery of
+	// agent CLIs running in tmux, their captured output and input, and the
+	// file helpers the GUI needs.
+	agent *agentManager
 	// priv runs the root-capable helper for writes inside a privileged file
 	// root. Nil when this host has no way to elevate (no sudo and not root);
 	// a privileged write then reports that instead of failing on permissions.
@@ -151,6 +155,9 @@ func NewApp(cfg config.DaemonConfig, logger *slog.Logger) (*App, error) {
 	}
 	app.logAlerts.SetAlerts(cfg.LogAlerts)
 	app.rt.Store(newReloadableConfig(cfg))
+	app.agent = newAgentManager(func() config.AgentConfig {
+		return app.rt.Load().agent
+	}, logger)
 	// The update checker resolves containers through the app's own container
 	// snapshot, so it is wired after construction.
 	app.updateCheck = newUpdateChecker(app.containersForRead, newRegistryClient())
@@ -248,6 +255,22 @@ func NewApp(cfg config.DaemonConfig, logger *slog.Logger) (*App, error) {
 	// the metrics middleware would only accept the metrics secret.
 	router.GET("/api/v1/terminal/sessions", app.handleTerminalSessions)
 	router.DELETE("/api/v1/terminal/sessions/:name", app.handleTerminalSessionKill)
+	// Coding-agent module (`maidagent`): discovers agent CLIs in tmux, streams
+	// their captured output, forwards input/keys and serves file helpers.
+	// Authenticates with the agent secret, falling back to the terminal and
+	// metrics credentials, so it is registered without authorizeMetrics.
+	router.GET("/api/v1/agent/health", app.handleAgentHealth)
+	router.GET("/api/v1/agent/sessions", app.handleAgentSessions)
+	router.POST("/api/v1/agent/sessions", app.handleAgentStart)
+	router.GET("/api/v1/agent/sessions/:id", app.handleAgentSession)
+	router.GET("/api/v1/agent/sessions/:id/events", app.handleAgentEvents)
+	router.POST("/api/v1/agent/sessions/:id/input", app.handleAgentInput)
+	router.POST("/api/v1/agent/sessions/:id/keys", app.handleAgentKeys)
+	router.GET("/api/v1/agent/sessions/:id/complete", app.handleAgentComplete)
+	router.GET("/api/v1/agent/sessions/:id/preview", app.handleAgentPreview)
+	router.POST("/api/v1/agent/sessions/:id/files", app.handleAgentUpload)
+	router.DELETE("/api/v1/agent/sessions/:id", app.handleAgentDelete)
+	router.POST("/api/v1/agent/hooks", app.handleAgentHook)
 	router.GET("/api/v1/metrics/history", authorizeMetrics, func(c *gin.Context) {
 		parseTime := func(name string) (*time.Time, error) {
 			raw := strings.TrimSpace(c.Query(name))
@@ -845,6 +868,9 @@ func (a *App) Shutdown(ctx context.Context) error {
 	// they have to be closed before the server drains.
 	if a.terminal != nil {
 		a.terminal.CloseAll()
+	}
+	if a.agent != nil {
+		a.agent.CloseAll()
 	}
 	// A task is work the daemon owns, not the client that asked for it: a pull
 	// left running past the daemon would write to a store nothing is tracking

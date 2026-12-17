@@ -272,3 +272,27 @@ allowWrite = false
 # maxWriteBytes = 8388608
 # Per-listing cap; a larger directory is reported with truncated = true.
 # maxListEntries = 5000
+
+# Opt-in coding-agent module (`maidagent`) at /api/v1/agent/*. It discovers
+# coding agents (codex, claude, antigravity, opencode, pi, oh-my-pi) running in
+# tmux on this host, streams their captured terminal output, forwards input and
+# key presses, and serves the file helpers (path completion, preview, upload)
+# the GUI needs. It can also start a new agent in a managed tmux session
+# (`maidagent-*`). Off by default: enabling it lets a credential holder type
+# into the account's tmux panes and start agent processes.
+[daemon.agent]
+enabled = false
+# Optional dedicated credential. Empty accepts the terminal secret, then
+# metricsSecret, matching the terminal's fallback.
+# secret = "replace-with-agent-secret"
+# Account tmux operations and started agents run as (via `sudo -H -u`).
+# Empty uses the daemon's own account.
+# user = "deploy"
+# Default absolute working directory for agents this daemon starts.
+# cwd = "/srv/app"
+# Optional allowlist of agent ids; empty allows every built-in agent.
+# allowedAgents = ["codex", "claude", "antigravity", "opencode", "pi", "omp"]
+# Cap on agent processes this daemon started that may run at once.
+maxSessions = 8
+# How often a watched pane is captured for the event stream (100ms..5s).
+captureInterval = "300ms"
