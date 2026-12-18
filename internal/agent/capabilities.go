@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -104,6 +105,8 @@ func (m *Manager) probeCapabilities(ctx context.Context, spec AgentSpec, cwd str
 		return m.probePiCapabilities(ctx, spec, binary, cwd, base)
 	case "opencode":
 		return m.probeOpenCodeCapabilities(ctx, binary, base)
+	case "antigravity":
+		return m.probeACPCapabilities(ctx, binary, cwd, base)
 	case "codex":
 		return m.probeCodexCapabilities(ctx, binary, base)
 	case "claude":
@@ -605,4 +608,199 @@ func effortIndex(value string) int {
 		}
 	}
 	return -1
+}
+
+func (m *Manager) probeACPCapabilities(ctx context.Context, binary, cwd string, base Capabilities) Capabilities {
+	if cwd == "" {
+		cwd = homeDirFor(m.policy().User)
+	}
+	timeoutCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	cmd := m.command(binary, []string{"acp"}, cwd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		base.Error = err.Error()
+		return base
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		base.Error = err.Error()
+		return base
+	}
+	if err := cmd.Start(); err != nil {
+		base.Error = err.Error()
+		return base
+	}
+	defer func() {
+		_ = stdin.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}()
+	lines := make(chan map[string]any, 16)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if !strings.HasPrefix(line, "{") {
+				continue
+			}
+			var m map[string]any
+			if json.Unmarshal([]byte(line), &m) == nil {
+				select {
+				case lines <- m:
+				case <-timeoutCtx.Done():
+					return
+				}
+			}
+		}
+	}()
+	send := func(id int, method string, params map[string]any) error {
+		data, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": id, "method": method, "params": params,
+		})
+		if err != nil {
+			return err
+		}
+		_, err = stdin.Write(append(data, '\n'))
+		return err
+	}
+	wait := func(id int) (map[string]any, error) {
+		for {
+			select {
+			case <-timeoutCtx.Done():
+				return nil, timeoutCtx.Err()
+			case message, ok := <-lines:
+				if !ok {
+					return nil, errors.New("ACP probe closed")
+				}
+				rawID, exists := message["id"]
+				if !exists || intPtrValue(rawID) != id {
+					continue
+				}
+				if errMap, ok := message["error"].(map[string]any); ok {
+					return nil, errors.New(firstNonEmpty(strVal(errMap["message"]), "ACP request failed"))
+				}
+				result, _ := message["result"].(map[string]any)
+				if result == nil {
+					result = map[string]any{}
+				}
+				return result, nil
+			}
+		}
+	}
+	if err := send(1, "initialize", map[string]any{
+		"protocolVersion": 1,
+		"clientCapabilities": map[string]any{
+			"fs": map[string]any{"readTextFile": false, "writeTextFile": false}, "terminal": false,
+		},
+		"clientInfo": map[string]any{"name": "MaidCafe", "version": "1"},
+	}); err != nil {
+		base.Error = err.Error()
+		return base
+	}
+	if _, err := wait(1); err != nil {
+		base.Error = err.Error()
+		return base
+	}
+	if err := send(2, "session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}}); err != nil {
+		base.Error = err.Error()
+		return base
+	}
+	result, err := wait(2)
+	if err != nil {
+		base.Error = err.Error()
+		return base
+	}
+	models := []ModelOption{}
+	seen := map[string]bool{}
+	if modelsMap, ok := result["models"].(map[string]any); ok {
+		if available, ok := modelsMap["availableModels"].([]any); ok {
+			for _, raw := range available {
+				model, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				id := firstNonEmpty(strVal(model["modelId"]), strVal(model["id"]))
+				if id == "" || seen[id] {
+					continue
+				}
+				seen[id] = true
+				provider := ""
+				if slash := strings.IndexByte(id, '/'); slash > 0 {
+					provider = id[:slash]
+				}
+				models = append(models, ModelOption{
+					ID: id, DisplayName: firstNonEmpty(strVal(model["name"]), id), Provider: provider,
+				})
+			}
+		}
+		if current := strVal(modelsMap["currentModelId"]); current != "" {
+			base.DefaultModel = current
+		}
+	}
+	effortsSet := map[string]bool{}
+	if rawOptions, ok := result["configOptions"].([]any); ok {
+		for _, raw := range rawOptions {
+			option, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			category := strVal(option["category"])
+			switch category {
+			case "model":
+				if choices, ok := option["options"].([]any); ok {
+					for _, rawChoice := range choices {
+						choice, ok := rawChoice.(map[string]any)
+						if !ok {
+							continue
+						}
+						id := strVal(choice["value"])
+						if id == "" || seen[id] {
+							continue
+						}
+						seen[id] = true
+						provider := ""
+						if slash := strings.IndexByte(id, '/'); slash > 0 {
+							provider = id[:slash]
+						}
+						models = append(models, ModelOption{
+							ID: id, DisplayName: firstNonEmpty(strVal(choice["name"]), id), Provider: provider,
+						})
+					}
+				}
+				if current := strVal(option["currentValue"]); current != "" {
+					base.DefaultModel = current
+				}
+			case "thought_level", "thought", "effort":
+				var efforts []string
+				if choices, ok := option["options"].([]any); ok {
+					for _, rawChoice := range choices {
+						if choice, ok := rawChoice.(map[string]any); ok {
+							if value := strVal(choice["value"]); value != "" && value != "default" {
+								efforts = append(efforts, value)
+								effortsSet[value] = true
+							}
+						}
+					}
+				}
+				if current := strVal(option["currentValue"]); current != "" && current != "default" {
+					base.DefaultReasoningEffort = current
+				}
+				if len(efforts) > 0 {
+					for i := range models {
+						models[i].SupportsReasoning = true
+						models[i].ReasoningEfforts = append([]string(nil), efforts...)
+					}
+				}
+			}
+		}
+	}
+	base.Models = models
+	if base.DefaultModel == "" && len(models) > 0 {
+		base.DefaultModel = models[0].ID
+	}
+	base.ReasoningEfforts = sortedEfforts(effortsSet)
+	return base
 }

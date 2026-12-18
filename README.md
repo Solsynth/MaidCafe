@@ -595,9 +595,19 @@ Every agent exposes the same session contract regardless of how it is driven:
 - **`structured`** — one streaming JSONL CLI turn per prompt for claude, codex
   and opencode (`codex exec --json`, `opencode run --format json`, `claude -p
   --output-format stream-json`), with follow-ups queued behind the running turn.
-- **`tmux`** — a detached `maidagent-*` session for antigravity and any agent
-  explicitly started with `backend = "tmux"`; pane output is polled at
+- **`acp`** — the Agent Client Protocol over stdio (`agy acp`, `opencode acp`)
+  for clients that expose an ACP server. The default for Antigravity; streams
+  message/thinking chunks, tool cards, plans, usage and commands, and answers
+  permission requests according to the session permission mode.
+- **`pty`** — a direct PTY attach owned by the daemon, without tmux. Built as
+  the TTY fallback for unsupported/interactive agents; input text/keys are
+  written to the PTY and the terminal buffer streams as a snapshot event.
+- **`tmux`** — a detached `maidagent-*` session for agents already running in
+  tmux or started with `backend = "tmux"`; pane output is polled at
   `captureInterval` and status is inferred from activity.
+
+An unknown agent id can also be started with an explicit `backend: "pty"` or
+`backend: "tmux"`; the id is used as the executable name.
 
 ```text
 GET    /api/v1/agent/health

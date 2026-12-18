@@ -422,15 +422,31 @@ func (d *rpcDriver) handleLine(line string) {
 	case "session_info_update":
 		d.session.setTitle(firstNonEmpty(strVal(m["title"]), strVal(m["name"])))
 	case "thinking_level_changed":
-		d.session.setReasoningEffort(firstNonEmpty(strVal(m["level"]), strVal(m["thinkingLevel"])))
+		if level := firstNonEmpty(strVal(m["level"]), strVal(m["thinkingLevel"])); level != "" {
+			d.session.setReasoningEffort(level)
+			d.mu.Lock()
+			d.lastEffort = level
+			d.mu.Unlock()
+		}
 	case "model_changed":
-		d.session.setModel(rpcModelID(m["model"]))
+		if model := rpcModelID(m["model"]); model != "" {
+			d.session.setModel(model)
+			d.mu.Lock()
+			d.lastModel = model
+			d.mu.Unlock()
+		}
 	case "config_update":
 		if model := rpcModelID(m["model"]); model != "" {
 			d.session.setModel(model)
+			d.mu.Lock()
+			d.lastModel = model
+			d.mu.Unlock()
 		}
 		if level := firstNonEmpty(strVal(m["thinkingLevel"]), strVal(m["level"])); level != "" {
 			d.session.setReasoningEffort(level)
+			d.mu.Lock()
+			d.lastEffort = level
+			d.mu.Unlock()
 		}
 	case "queue_update":
 		queued := 0
@@ -476,11 +492,21 @@ func (d *rpcDriver) handleResponse(m map[string]any) {
 		if sid := strVal(data["sessionId"]); sid != "" {
 			d.session.setProviderSessionID(sid)
 		}
-		if model := rpcModelID(data["model"]); model != "" {
+		d.mu.Lock()
+		lastModel := d.lastModel
+		lastEffort := d.lastEffort
+		d.mu.Unlock()
+		if model := rpcModelID(data["model"]); model != "" && (lastModel == "" || model == lastModel) {
 			d.session.setModel(model)
+			d.mu.Lock()
+			d.lastModel = model
+			d.mu.Unlock()
 		}
-		if effort := firstNonEmpty(strVal(data["configuredThinkingLevel"]), strVal(data["thinkingLevel"])); effort != "" {
+		if effort := firstNonEmpty(strVal(data["configuredThinkingLevel"]), strVal(data["thinkingLevel"])); effort != "" && (lastEffort == "" || effort == lastEffort) {
 			d.session.setReasoningEffort(effort)
+			d.mu.Lock()
+			d.lastEffort = effort
+			d.mu.Unlock()
 		}
 		if name := firstNonEmpty(strVal(data["sessionName"]), strVal(data["title"])); name != "" {
 			d.session.setTitle(name)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -607,6 +608,136 @@ fi
 	}
 }
 
+func TestACPSessionUpdatesHUDAndCommands(t *testing.T) {
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"Fake ACP","version":"1"}}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-1"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello "}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read file","kind":"read","status":"in_progress","rawInput":{"path":"a.txt"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","rawOutput":"data"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"plan","entries":[{"content":"Plan A","status":"completed"},{"content":"Plan B","status":"in_progress"}]}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"usage_update","used":4000,"size":100000}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact context"}]}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"session_info_update","title":"ACP title"}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+	writeExecutable(t, binDir, "agy", script)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	mgr := testManager(t, nil)
+	view, err := mgr.Start(context.Background(), StartRequest{Agent: "antigravity", Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatalf("start acp session: %v", err)
+	}
+	if view.Backend != string(BackendACP) {
+		t.Fatalf("backend = %q, want acp", view.Backend)
+	}
+	if err := mgr.Input(context.Background(), view.ID, InputRequest{Text: "hi"}); err != nil {
+		t.Fatalf("input acp: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		page, err := mgr.Events(context.Background(), view.ID, 0, 0)
+		if err != nil || page.State.Status != StatusIdle {
+			return false
+		}
+		for _, event := range page.Events {
+			if event.Kind == EventMessage && event.Role == "assistant" &&
+				event.Text == "hello acp" && !event.Streaming {
+				return true
+			}
+		}
+		return false
+	})
+	sessionView, err := mgr.Get(view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sessionView.Title != "ACP title" || sessionView.ProviderSessionID != "acp-1" {
+		t.Fatalf("acp session = %#v", sessionView)
+	}
+	if len(sessionView.Commands) != 1 || sessionView.Commands[0].Name != "compact" {
+		t.Fatalf("acp commands = %#v", sessionView.Commands)
+	}
+	if sessionView.HUD == nil || sessionView.HUD.ContextUsed == nil || *sessionView.HUD.ContextUsed != 4000 ||
+		sessionView.HUD.ContextWindow == nil || *sessionView.HUD.ContextWindow != 100000 ||
+		len(sessionView.HUD.Todos) != 2 || sessionView.HUD.Todos[1].Status != "in_progress" {
+		t.Fatalf("acp hud = %#v", sessionView.HUD)
+	}
+	page := readEventsSince(t, mgr, view.ID, 0)
+	var tool Event
+	for _, event := range page.Events {
+		if event.ID == "tool:c1" {
+			tool = event
+		}
+	}
+	if tool.ToolStatus != ToolCompleted || tool.ToolOutput != "data" || tool.Title != "Read file" {
+		t.Fatalf("acp tool = %#v", tool)
+	}
+}
+
+func TestPTYBackendSessionIO(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("PTY is unavailable on Windows")
+	}
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+printf 'pty-ready\n'
+while IFS= read -r line; do
+  printf 'pty-echo:%s\n' "$line"
+done
+`
+	writeExecutable(t, binDir, "agy", script)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	mgr := testManager(t, func(cfg *config.AgentConfig) {
+		cfg.CaptureInterval = 50 * time.Millisecond
+	})
+	view, err := mgr.Start(context.Background(), StartRequest{Agent: "antigravity", Cwd: t.TempDir(), Backend: "pty"})
+	if err != nil {
+		t.Fatalf("start pty session: %v", err)
+	}
+	if view.Backend != string(BackendPTY) {
+		t.Fatalf("backend = %q, want pty", view.Backend)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		page, err := mgr.Events(context.Background(), view.ID, 0, 0)
+		if err != nil {
+			return false
+		}
+		for _, event := range page.Events {
+			if event.Kind == EventTerminal && strings.Contains(event.Text, "pty-ready") {
+				return true
+			}
+		}
+		return false
+	})
+	if err := mgr.Input(context.Background(), view.ID, InputRequest{Text: "hello"}); err != nil {
+		t.Fatalf("input pty: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		page, err := mgr.Events(context.Background(), view.ID, 0, 0)
+		if err != nil {
+			return false
+		}
+		for _, event := range page.Events {
+			if event.Kind == EventTerminal && strings.Contains(event.Text, "pty-echo:hello") {
+				return true
+			}
+		}
+		return false
+	})
+	if err := mgr.Delete(view.ID); err != nil {
+		t.Fatalf("delete pty session: %v", err)
+	}
+}
+
 func TestTmuxBackendSessionIO(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux is not installed")
@@ -630,7 +761,7 @@ done
 	mgr := testManager(t, func(cfg *config.AgentConfig) {
 		cfg.CaptureInterval = 30 * time.Millisecond
 	})
-	view, err := mgr.Start(context.Background(), StartRequest{Agent: "antigravity", Cwd: t.TempDir()})
+	view, err := mgr.Start(context.Background(), StartRequest{Agent: "antigravity", Cwd: t.TempDir(), Backend: "tmux"})
 	if err != nil {
 		t.Fatalf("start tmux session: %v", err)
 	}

@@ -39,7 +39,7 @@ type agentSpec struct {
 var agentCatalog = []agentSpec{
 	{ID: "codex", Name: "Codex", Binaries: []string{"codex"}, ArgHints: []string{"@openai/codex"}},
 	{ID: "claude", Name: "Claude Code", Binaries: []string{"claude", "claude-code"}, ArgHints: []string{"claude-code", "@anthropic-ai/claude"}},
-	{ID: "antigravity", Name: "Antigravity", Binaries: []string{"antigravity", "antigravity-cli"}, ArgHints: []string{"antigravity"}},
+	{ID: "antigravity", Name: "Antigravity", Binaries: []string{"agy", "antigravity", "antigravity-cli"}, ArgHints: []string{"antigravity", "agy"}},
 	{ID: "opencode", Name: "OpenCode", Binaries: []string{"opencode"}, ArgHints: []string{"opencode-ai", "opencode"}},
 	{ID: "pi", Name: "Pi", Binaries: []string{"pi", "pi-coding-agent"}, ArgHints: []string{"pi-coding-agent", "@mariozechner/pi"}},
 	{ID: "omp", Name: "Oh My Pi", Binaries: []string{"omp", "oh-my-pi"}, ArgHints: []string{"oh-my-pi", "@oh-my-pi", "/omp/"}, SupportsImages: true},

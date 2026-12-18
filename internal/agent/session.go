@@ -715,6 +715,10 @@ func (s *Session) ensureDriverLocked(startNew bool) (Driver, error) {
 		driver = newRPCDriver(s, s.mgr, spec)
 	case BackendStructured:
 		driver = newStructuredDriver(s, s.mgr, spec)
+	case BackendACP:
+		driver = newACPDriver(s, s.mgr, spec)
+	case BackendPTY:
+		driver = newPTYDriver(s, s.mgr, spec)
 	case BackendTmux:
 		driver = newTmuxDriver(s, s.mgr, spec, startNew)
 	default:

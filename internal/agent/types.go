@@ -25,6 +25,8 @@ type Backend string
 const (
 	BackendRPC        Backend = "rpc"
 	BackendStructured Backend = "structured"
+	BackendACP        Backend = "acp"
+	BackendPTY        Backend = "pty"
 	BackendTmux       Backend = "tmux"
 	BackendHook       Backend = "hook"
 )
@@ -84,28 +86,30 @@ type AgentSpec struct {
 var Catalog = []AgentSpec{
 	{
 		ID: "codex", Name: "Codex", Binaries: []string{"codex"},
-		Backends: []Backend{BackendStructured, BackendTmux}, DefaultBackend: BackendStructured,
+		Backends: []Backend{BackendStructured, BackendPTY, BackendTmux}, DefaultBackend: BackendStructured,
 	},
 	{
 		ID: "claude", Name: "Claude Code", Binaries: []string{"claude", "claude-code"},
-		Backends: []Backend{BackendStructured, BackendTmux}, DefaultBackend: BackendStructured,
+		Backends: []Backend{BackendStructured, BackendPTY, BackendTmux}, DefaultBackend: BackendStructured,
 	},
 	{
 		ID: "antigravity", Name: "Antigravity", Binaries: []string{"agy", "antigravity", "antigravity-cli"},
-		Backends: []Backend{BackendTmux}, DefaultBackend: BackendTmux,
+		Backends: []Backend{BackendACP, BackendPTY, BackendTmux}, DefaultBackend: BackendACP,
+		SupportsCommands: true, SupportsConfig: true, SupportsImages: true,
 	},
 	{
 		ID: "opencode", Name: "OpenCode", Binaries: []string{"opencode"},
-		Backends: []Backend{BackendStructured, BackendTmux}, DefaultBackend: BackendStructured,
+		Backends: []Backend{BackendStructured, BackendACP, BackendPTY, BackendTmux}, DefaultBackend: BackendStructured,
+		SupportsCommands: true, SupportsConfig: true, SupportsImages: true,
 	},
 	{
 		ID: "pi", Name: "Pi", Binaries: []string{"pi", "pi-coding-agent"},
-		Backends: []Backend{BackendRPC, BackendStructured, BackendTmux}, DefaultBackend: BackendRPC,
+		Backends: []Backend{BackendRPC, BackendStructured, BackendPTY, BackendTmux}, DefaultBackend: BackendRPC,
 		Persistent: true, SupportsSteering: true, SupportsCommands: true, SupportsConfig: true,
 	},
 	{
 		ID: "omp", Name: "Oh My Pi", Binaries: []string{"omp", "oh-my-pi"},
-		Backends: []Backend{BackendRPC, BackendStructured, BackendTmux}, DefaultBackend: BackendRPC,
+		Backends: []Backend{BackendRPC, BackendStructured, BackendPTY, BackendTmux}, DefaultBackend: BackendRPC,
 		SupportsImages: true, Persistent: true, SupportsSteering: true,
 		SupportsCommands: true, SupportsConfig: true,
 	},

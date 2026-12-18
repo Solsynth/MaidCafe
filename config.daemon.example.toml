@@ -274,12 +274,12 @@ allowWrite = false
 # maxListEntries = 5000
 
 # Opt-in coding-agent module (`maidagent`) at /api/v1/agent/*. It drives
-# codex, claude, antigravity, opencode, pi and oh-my-pi over one session API:
-# persistent JSON-RPC (omp/pi), one-shot structured JSONL (claude/codex/
-# opencode), tmux-backed sessions and discovery of agents already running in
-# tmux. Capabilities, file helpers, git status/diff and persisted structured
-# session history are included. Off by default: enabling it lets a credential
-# holder run agents and type into the account's tmux panes.
+# codex, claude, antigravity (agy), opencode, pi and oh-my-pi over one session
+# API: persistent JSON-RPC (omp/pi), one-shot structured JSONL
+# (claude/codex/opencode), ACP (agy/opencode), direct PTY attach and tmux
+# sessions/discovery. Capabilities, file helpers, git status/diff and persisted
+# structured session history are included. Off by default: enabling it lets a
+# credential holder run agents and type into the account's tmux panes.
 [daemon.agent]
 enabled = false
 # Optional dedicated credential. Empty accepts the terminal secret, then

@@ -410,8 +410,11 @@ func (m *Manager) Health() Health {
 	}
 	health := Health{
 		OK: true, Version: ModuleVersion, Tmux: m.tmuxInstalled(),
-		Backends: []string{string(BackendRPC), string(BackendStructured), string(BackendTmux), string(BackendHook)},
-		Agents:   agents,
+		Backends: []string{
+			string(BackendRPC), string(BackendStructured), string(BackendACP),
+			string(BackendPTY), string(BackendTmux), string(BackendHook),
+		},
+		Agents: agents,
 	}
 	m.healthMu.Lock()
 	m.healthCache = &health
@@ -433,7 +436,18 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionView, err
 	}
 	spec, ok := Spec(agentID)
 	if !ok {
-		return SessionView{}, NewError(400, "unknown agent %q", req.Agent)
+		requested := strings.ToLower(trimSpace(req.Backend))
+		if requested != string(BackendPTY) && requested != string(BackendTmux) {
+			return SessionView{}, NewError(400, "unknown agent %q", req.Agent)
+		}
+		if !validSessionID(agentID) {
+			return SessionView{}, NewError(400, "agent id must match [A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+		}
+		spec = AgentSpec{
+			ID: agentID, Name: agentID, Binaries: []string{agentID},
+			Backends: []Backend{BackendPTY, BackendTmux}, DefaultBackend: BackendPTY,
+			SupportsImages: true,
+		}
 	}
 	if !m.allowedAgent(agentID) {
 		return SessionView{}, NewError(403, "agent %q is not allowed by daemon.agent.allowedAgents", agentID)
