@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +37,8 @@ func (a *App) mountAgentRoutes(router *gin.Engine) {
 	router.POST("/api/v1/agent/sessions/:id/abort", a.handleAgentAbort)
 	router.PATCH("/api/v1/agent/sessions/:id/config", a.handleAgentConfig)
 	router.GET("/api/v1/agent/sessions/:id/commands", a.handleAgentCommands)
+	router.GET("/api/v1/agent/fs/list", a.handleAgentFsList)
+	router.GET("/api/v1/agent/fs/complete", a.handleAgentFsComplete)
 	router.GET("/api/v1/agent/sessions/:id/complete", a.handleAgentComplete)
 	router.GET("/api/v1/agent/sessions/:id/preview", a.handleAgentPreview)
 	router.POST("/api/v1/agent/sessions/:id/files", a.handleAgentUpload)
@@ -438,6 +442,66 @@ func (a *App) handleAgentCommands(c *gin.Context) {
 		commands = []agent.SlashCommand{}
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "commands": commands})
+}
+
+func (a *App) handleAgentFsList(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	limit := 200
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	entries, err := agentListDirectory(c.Query("path"), limit)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": err.Error()})
+		return
+	}
+	if entries == nil {
+		entries = []agentFileEntry{}
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "entries": entries})
+}
+
+func (a *App) handleAgentFsComplete(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	cwd := strings.TrimSpace(c.Query("cwd"))
+	if cwd == "" || !filepath.IsAbs(cwd) {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "cwd must be an absolute path"})
+		return
+	}
+	info, err := os.Stat(cwd)
+	if err != nil {
+		if os.IsNotExist(err) {
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "cwd does not exist"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": err.Error()})
+		return
+	}
+	if !info.IsDir() {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "cwd is not a directory"})
+		return
+	}
+	limit := 50
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	entries, err := agentComplete(cwd, c.Query("path"), limit)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": err.Error()})
+		return
+	}
+	if entries == nil {
+		entries = []agentFileEntry{}
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "entries": entries})
 }
 
 func (a *App) handleAgentComplete(c *gin.Context) {

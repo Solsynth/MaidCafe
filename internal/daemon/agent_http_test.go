@@ -91,6 +91,9 @@ func TestAgentHTTPHookEventsFilesAndDelete(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cwd, "src", "main.go"), []byte("package main\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(cwd, "README.md"), []byte("# test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	status, body := agentRequest(t, http.MethodPost, base+"/api/v1/agent/hooks", "metrics-secret", map[string]any{
 		"agent": "omp", "cwd": cwd, "title": "Hook test",
@@ -146,6 +149,26 @@ func TestAgentHTTPHookEventsFilesAndDelete(t *testing.T) {
 	entries, _ := body["entries"].([]any)
 	if len(entries) != 1 {
 		t.Fatalf("entries = %v", body)
+	}
+	status, body = agentRequest(t, http.MethodGet, base+"/api/v1/agent/fs/list?path="+urlQuery(cwd), "metrics-secret", nil)
+	if status != http.StatusOK {
+		t.Fatalf("fs list = %d %v", status, body)
+	}
+	fsEntries, _ := body["entries"].([]any)
+	if len(fsEntries) < 2 {
+		t.Fatalf("fs entries = %v", body)
+	}
+	status, body = agentRequest(t, http.MethodGet, base+"/api/v1/agent/fs/complete?cwd="+urlQuery(cwd)+"&path=src/ma", "metrics-secret", nil)
+	if status != http.StatusOK {
+		t.Fatalf("fs complete = %d %v", status, body)
+	}
+	fsComplete, _ := body["entries"].([]any)
+	if len(fsComplete) != 1 {
+		t.Fatalf("fs complete entries = %v", body)
+	}
+	status, body = agentRequest(t, http.MethodGet, base+"/api/v1/agent/fs/list?path=relative", "metrics-secret", nil)
+	if status != http.StatusBadRequest {
+		t.Fatalf("relative fs list = %d %v", status, body)
 	}
 	status, body = agentRequest(t, http.MethodGet, base+"/api/v1/agent/sessions/"+id+"/complete?path=../", "metrics-secret", nil)
 	if status != http.StatusBadRequest {

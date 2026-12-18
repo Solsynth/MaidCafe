@@ -770,6 +770,64 @@ type agentFilePreview struct {
 	Truncated  bool   `json:"truncated,omitempty"`
 }
 
+// agentListDirectory lists one absolute directory for the agent file browser.
+// The agent API already grants session-scoped filesystem access; this exposes
+// folder browsing before a session exists without depending on daemon.files
+// roots, which are for the general file manager.
+func agentListDirectory(rawDir string, limit int) ([]agentFileEntry, error) {
+	dir := strings.TrimSpace(rawDir)
+	if dir == "" {
+		return nil, errors.New("path is required")
+	}
+	if !filepath.IsAbs(dir) {
+		return nil, errors.New("path must be absolute")
+	}
+	dir = filepath.Clean(dir)
+	info, err := os.Stat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("directory %q does not exist", dir)
+		}
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%q is not a directory", dir)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	out := make([]agentFileEntry, 0, min(len(entries), limit))
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == "." || name == ".." {
+			continue
+		}
+		isDir := entry.IsDir()
+		if !isDir && entry.Type()&os.ModeSymlink != 0 {
+			if target, statErr := os.Stat(filepath.Join(dir, name)); statErr == nil {
+				isDir = target.IsDir()
+			}
+		}
+		out = append(out, agentFileEntry{
+			Path:  filepath.ToSlash(filepath.Join(dir, name)),
+			Name:  name,
+			IsDir: isDir,
+		})
+	}
+	agentSortEntries(out)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 func agentComplete(root, query string, limit int) ([]agentFileEntry, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 50
