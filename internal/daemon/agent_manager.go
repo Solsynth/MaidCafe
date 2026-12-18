@@ -255,14 +255,19 @@ func (m *agentManager) discover(ctx context.Context, policy config.AgentConfig, 
 	for _, pane := range panes {
 		panePIDs[pane.PID] = true
 		spec, proc, ok := detectAgentForPane(pane, procs)
-		if !ok {
-			continue
-		}
-		if !agentAllowed(policy, spec.ID) {
-			continue
-		}
 		id := tmuxSessionID(pane.Session, pane.PaneID)
 		managed := strings.HasPrefix(pane.Session, "maidagent-")
+		if !ok && pane.Dead && managed {
+			// A dead pane loses its process tree and may lose its title, so
+			// detection fails exactly when the agent exited. Keep only managed
+			// sessions visible in that case — the module started them, so it
+			// knows they were agents — instead of listing every dead shell.
+			spec = agentSpec{ID: "unknown", Name: "Unknown"}
+		} else if !ok {
+			continue
+		} else if !agentAllowed(policy, spec.ID) {
+			continue
+		}
 		if managed {
 			m.mu.Lock()
 			m.managed[pane.Session] = true
@@ -282,7 +287,7 @@ func (m *agentManager) discover(ctx context.Context, policy config.AgentConfig, 
 			Title:          title,
 			Cwd:            cwd,
 			Source:         "tmux",
-			Status:         "running",
+			Status:         agentPaneStatus(pane.Dead, pane.Activity, now),
 			TmuxSession:    pane.Session,
 			TmuxPane:       pane.PaneID,
 			Command:        strings.TrimSpace(pane.CurrentCommand + " " + proc.Args),
@@ -339,17 +344,25 @@ func (m *agentManager) discover(ctx context.Context, policy config.AgentConfig, 
 		byID[id] = view
 	}
 
-	// Hook sessions: registered by external adapters or hook scripts.
+	// Hook sessions: registered by external adapters or hook scripts. Their
+	// status comes from the newest `status` event an adapter posted, so a
+	// structured adapter can drive the client's notifications directly.
 	m.mu.Lock()
 	for id, meta := range m.hookMetas {
 		spec, _ := agentSpecByID(meta.Agent)
+		status := "running"
+		if state := m.states[id]; state != nil {
+			state.mu.Lock()
+			status = agentHookStatus(state.events)
+			state.mu.Unlock()
+		}
 		view := agentSessionView{
 			ID:             id,
 			Agent:          meta.Agent,
 			Title:          meta.Title,
 			Cwd:            meta.Cwd,
 			Source:         "hook",
-			Status:         "running",
+			Status:         status,
 			SupportsImages: spec.SupportsImages || meta.Agent == "omp",
 			UpdatedAt:      meta.UpdatedAt,
 		}

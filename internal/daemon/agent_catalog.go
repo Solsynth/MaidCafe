@@ -221,10 +221,22 @@ type tmuxPane struct {
 	PID            int
 	Active         bool
 	Attached       int
-	Title          string
+	// Dead marks a pane whose command has exited (`pane_dead`); activity is
+	// the session's last-output unix time (`session_activity`), 0 when the
+	// legacy 10-field format answered.
+	Dead     bool
+	Activity int64
+	Title    string
 }
 
-const agentTmuxPaneFormat = "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_id}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_active}\t#{session_attached}\t#{pane_title}"
+// The extended row adds pane_dead and session_activity so a session's status
+// can be inferred without capturing the pane.
+const agentTmuxPaneFormat = "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_id}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_active}\t#{session_attached}\t#{pane_dead}\t#{session_activity}\t#{pane_title}"
+
+// The format before dead/activity existed; an older tmux that rejects an
+// unknown format variable falls back to it, losing status inference but not
+// discovery.
+const agentTmuxPaneLegacyFormat = "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_id}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_active}\t#{session_attached}\t#{pane_title}"
 
 func parseTmuxPaneRows(output string) []tmuxPane {
 	panes := make([]tmuxPane, 0, 8)
@@ -233,7 +245,7 @@ func parseTmuxPaneRows(output string) []tmuxPane {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		fields := strings.SplitN(line, "\t", 10)
+		fields := strings.SplitN(line, "\t", 12)
 		if len(fields) < 10 {
 			continue
 		}
@@ -244,7 +256,7 @@ func parseTmuxPaneRows(output string) []tmuxPane {
 		if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
 			continue
 		}
-		panes = append(panes, tmuxPane{
+		pane := tmuxPane{
 			Session:        fields[0],
 			Window:         window,
 			PaneIndex:      paneIndex,
@@ -254,8 +266,14 @@ func parseTmuxPaneRows(output string) []tmuxPane {
 			PID:            pid,
 			Active:         fields[7] == "1",
 			Attached:       attached,
-			Title:          fields[9],
-		})
+			Title:          strings.Join(fields[9:], "\t"),
+		}
+		if len(fields) >= 12 {
+			pane.Dead = fields[9] == "1"
+			pane.Activity, _ = strconv.ParseInt(fields[10], 10, 64)
+			pane.Title = fields[11]
+		}
+		panes = append(panes, pane)
 	}
 	return panes
 }
@@ -301,6 +319,7 @@ func tmuxNoServer(stderr string) bool {
 
 // discoverTmuxPanes lists every tmux pane visible to the agent policy's user.
 // A host with no tmux or no running server is an empty listing, not an error.
+// An older tmux that rejects the extended format falls back to the legacy one.
 func (m *agentManager) discoverTmuxPanes(ctx context.Context, policy config.AgentConfig) ([]tmuxPane, bool) {
 	if !agentTmuxInstalled() {
 		return nil, false
@@ -310,9 +329,43 @@ func (m *agentManager) discoverTmuxPanes(ctx context.Context, policy config.Agen
 		if tmuxNoServer(stderr) || tmuxNoServer(stdout) {
 			return nil, true
 		}
+		if legacy, _, legacyErr := m.runTmux(ctx, policy, nil, "list-panes", "-a", "-F", agentTmuxPaneLegacyFormat); legacyErr == nil {
+			return parseTmuxPaneRows(legacy), true
+		}
 		return nil, true
 	}
 	return parseTmuxPaneRows(stdout), true
+}
+
+// agentIdleAfter is how long a tmux session may stay silent before its agent
+// counts as idle rather than running. An agent generating output ticks the
+// session clock constantly; a quiet session is one waiting on the user.
+const agentIdleAfter = 10 * time.Second
+
+// agentPaneStatus infers a tmux session's status from the pane row: a dead
+// pane has exited, a session silent past agentIdleAfter is idle, anything
+// else is running. No activity timestamp (legacy tmux) stays running.
+func agentPaneStatus(dead bool, activity int64, now time.Time) string {
+	if dead {
+		return "exited"
+	}
+	if activity > 0 && now.Sub(time.Unix(activity, 0)) > agentIdleAfter {
+		return "idle"
+	}
+	return "running"
+}
+
+// agentHookStatus returns a hook session's status from its newest `status`
+// event, defaulting to running while no adapter reported one.
+func agentHookStatus(events []agentEvent) string {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Kind == "status" {
+			if status := strings.TrimSpace(events[i].Text); status != "" {
+				return status
+			}
+		}
+	}
+	return "running"
 }
 
 func tmuxSessionID(session, paneID string) string {

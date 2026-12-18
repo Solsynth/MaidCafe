@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -302,5 +303,62 @@ func TestAgentHTTPModule(t *testing.T) {
 	status, body := agentRequest(t, http.MethodGet, "http://"+disabled.ListenAddr()+"/api/v1/agent/sessions", "metrics-secret", nil)
 	if status != http.StatusForbidden || body["error"] != "agent module disabled" {
 		t.Fatalf("disabled module = %d %+v", status, body)
+	}
+}
+
+func TestAgentStatusInference(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		dead     bool
+		activity int64
+		want     string
+	}{
+		{dead: true, activity: now.Unix(), want: "exited"},
+		{dead: false, activity: now.Unix(), want: "running"},
+		{dead: false, activity: now.Add(-time.Hour).Unix(), want: "idle"},
+		{dead: false, activity: now.Add(-agentIdleAfter - time.Second).Unix(), want: "idle"},
+		{dead: false, activity: now.Add(-agentIdleAfter + 2*time.Second).Unix(), want: "running"},
+		{dead: false, activity: 0, want: "running"},
+	}
+	for _, tc := range cases {
+		if got := agentPaneStatus(tc.dead, tc.activity, now); got != tc.want {
+			t.Errorf("agentPaneStatus(dead=%v, activity=%d) = %q, want %q", tc.dead, tc.activity, got, tc.want)
+		}
+	}
+}
+
+func TestAgentHookStatusFromEvents(t *testing.T) {
+	events := []agentEvent{
+		{Kind: "message", Text: "hello"},
+		{Kind: "status", Text: "waiting"},
+		{Kind: "message", Text: "later"},
+	}
+	if got := agentHookStatus(events); got != "waiting" {
+		t.Fatalf("agentHookStatus = %q, want waiting", got)
+	}
+	if got := agentHookStatus(events[:1]); got != "running" {
+		t.Fatalf("agentHookStatus without status event = %q, want running", got)
+	}
+}
+
+func TestParseTmuxPaneRowsExtended(t *testing.T) {
+	now := time.Now().Unix()
+	row := "work\t0\t1\t%3\tbash\t/srv/app\t1234\t1\t2\t0\t" + strconv.FormatInt(now, 10) + "\tclaude — session"
+	panes := parseTmuxPaneRows(row + "\n")
+	if len(panes) != 1 {
+		t.Fatalf("panes = %d, want 1", len(panes))
+	}
+	pane := panes[0]
+	if pane.Dead || pane.Activity != now || pane.Title != "claude — session" {
+		t.Fatalf("unexpected extended pane: %+v", pane)
+	}
+	if status := agentPaneStatus(pane.Dead, pane.Activity, time.Now()); status != "running" {
+		t.Fatalf("status = %q, want running", status)
+	}
+	// A legacy row (10 fields) still parses with dead=false, activity=0.
+	legacy := "work\t0\t1\t%3\tbash\t/srv/app\t1234\t1\t2\ttitled pane"
+	panes = parseTmuxPaneRows(legacy + "\n")
+	if len(panes) != 1 || panes[0].Dead || panes[0].Activity != 0 || panes[0].Title != "titled pane" {
+		t.Fatalf("unexpected legacy pane: %+v", panes)
 	}
 }
