@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"src.solsynth.dev/solsynth/maidcafe/internal/agent"
 	"src.solsynth.dev/solsynth/maidcafe/internal/config"
 )
 
@@ -52,6 +53,9 @@ type App struct {
 	// agent CLIs running in tmux, their captured output and input, and the
 	// file helpers the GUI needs.
 	agent *agentManager
+	// agentMgr runs provider-neutral structured/RPC/tmux sessions with
+	// persisted history and normalized event streams.
+	agentMgr *agent.Manager
 	// priv runs the root-capable helper for writes inside a privileged file
 	// root. Nil when this host has no way to elevate (no sudo and not root);
 	// a privileged write then reports that instead of failing on permissions.
@@ -150,6 +154,7 @@ func NewApp(cfg config.DaemonConfig, logger *slog.Logger) (*App, error) {
 		watched:         watchedStore,
 		jobs:            jobs,
 		terminal:        newTerminalManager(logger, audit),
+		agentMgr:        agent.NewManager(cfg.Agent, logger),
 		priv:            priv,
 		logger:          logger,
 	}
@@ -255,22 +260,12 @@ func NewApp(cfg config.DaemonConfig, logger *slog.Logger) (*App, error) {
 	// the metrics middleware would only accept the metrics secret.
 	router.GET("/api/v1/terminal/sessions", app.handleTerminalSessions)
 	router.DELETE("/api/v1/terminal/sessions/:name", app.handleTerminalSessionKill)
-	// Coding-agent module (`maidagent`): discovers agent CLIs in tmux, streams
-	// their captured output, forwards input/keys and serves file helpers.
-	// Authenticates with the agent secret, falling back to the terminal and
-	// metrics credentials, so it is registered without authorizeMetrics.
-	router.GET("/api/v1/agent/health", app.handleAgentHealth)
-	router.GET("/api/v1/agent/sessions", app.handleAgentSessions)
-	router.POST("/api/v1/agent/sessions", app.handleAgentStart)
-	router.GET("/api/v1/agent/sessions/:id", app.handleAgentSession)
-	router.GET("/api/v1/agent/sessions/:id/events", app.handleAgentEvents)
-	router.POST("/api/v1/agent/sessions/:id/input", app.handleAgentInput)
-	router.POST("/api/v1/agent/sessions/:id/keys", app.handleAgentKeys)
-	router.GET("/api/v1/agent/sessions/:id/complete", app.handleAgentComplete)
-	router.GET("/api/v1/agent/sessions/:id/preview", app.handleAgentPreview)
-	router.POST("/api/v1/agent/sessions/:id/files", app.handleAgentUpload)
-	router.DELETE("/api/v1/agent/sessions/:id", app.handleAgentDelete)
-	router.POST("/api/v1/agent/hooks", app.handleAgentHook)
+	// Coding-agent module (`maidagent`): provider-neutral structured/RPC
+	// sessions plus tmux discovery, captured output, input/keys and file
+	// helpers. Authenticates with the agent secret, falling back to the
+	// terminal and metrics credentials, so it is registered without
+	// authorizeMetrics.
+	app.mountAgentRoutes(router)
 	router.GET("/api/v1/metrics/history", authorizeMetrics, func(c *gin.Context) {
 		parseTime := func(name string) (*time.Time, error) {
 			raw := strings.TrimSpace(c.Query(name))
@@ -871,6 +866,9 @@ func (a *App) Shutdown(ctx context.Context) error {
 	}
 	if a.agent != nil {
 		a.agent.CloseAll()
+	}
+	if a.agentMgr != nil {
+		a.agentMgr.Close()
 	}
 	// A task is work the daemon owns, not the client that asked for it: a pull
 	// left running past the daemon would write to a store nothing is tracking

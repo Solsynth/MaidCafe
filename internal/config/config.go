@@ -382,6 +382,9 @@ type AgentConfig struct {
 	// CaptureInterval is how often a watched pane is captured for the event
 	// stream; 0 uses AgentDefaultCapture.
 	CaptureInterval time.Duration `mapstructure:"captureInterval"`
+	// HistoryDir persists structured/RPC session metadata and event logs across
+	// daemon restarts. Empty keeps those sessions in memory only.
+	HistoryDir string `mapstructure:"historyDir"`
 }
 
 // TerminalRelayConfig is the cloud-relayed terminal policy. A relayed session
@@ -648,6 +651,7 @@ const (
 	AgentDefaultCapture     = 300 * time.Millisecond
 	AgentMinCapture         = 100 * time.Millisecond
 	AgentMaxCapture         = 5 * time.Second
+	AgentDefaultHistoryDir  = "/var/lib/maidcafe/agent"
 
 	// TerminalRelayDefaultPollWait is how long one cloud relay pickup
 	// long-poll holds before it returns empty, used when
@@ -834,6 +838,14 @@ func normalizeFilesRoots() {
 	}
 }
 
+// AgentIDs lists the coding-agent catalog ids the daemon knows how to drive.
+var AgentIDs = []string{"codex", "claude", "antigravity", "opencode", "pi", "omp"}
+
+// ValidAgentID reports whether id is a known catalog entry.
+func ValidAgentID(id string) bool {
+	return slices.Contains(AgentIDs, id)
+}
+
 // validateAgent checks the coding-agent module policy. Shape checks run even
 // when the module is disabled so a bad table fails loudly at startup.
 func validateAgent(cfg AgentConfig) error {
@@ -854,15 +866,19 @@ func validateAgent(cfg AgentConfig) error {
 	if cfg.CaptureInterval != 0 && (cfg.CaptureInterval < AgentMinCapture || cfg.CaptureInterval > AgentMaxCapture) {
 		return fmt.Errorf("daemon.agent.captureInterval must be between %s and %s", AgentMinCapture, AgentMaxCapture)
 	}
+	if cfg.HistoryDir != "" && !filepath.IsAbs(cfg.HistoryDir) {
+		return fmt.Errorf("daemon.agent.historyDir must be an absolute path")
+	}
 	seen := make(map[string]struct{}, len(cfg.AllowedAgents))
-	for i, name := range cfg.AllowedAgents {
-		if !runtimeNamePattern.MatchString(name) {
-			return fmt.Errorf("daemon.agent.allowedAgents[%d] must match [a-z][a-z0-9_-]*", i)
+	for i, raw := range cfg.AllowedAgents {
+		id := strings.ToLower(strings.TrimSpace(raw))
+		if id == "" || strings.TrimSpace(raw) != raw || !ValidAgentID(id) {
+			return fmt.Errorf("daemon.agent.allowedAgents[%d] %q is not a known agent (%s)", i, raw, strings.Join(AgentIDs, ", "))
 		}
-		if _, ok := seen[name]; ok {
-			return fmt.Errorf("daemon.agent.allowedAgents[%d] %q is duplicated", i, name)
+		if _, ok := seen[id]; ok {
+			return fmt.Errorf("daemon.agent.allowedAgents[%d] %q is duplicated", i, id)
 		}
-		seen[name] = struct{}{}
+		seen[id] = struct{}{}
 	}
 	return nil
 }
@@ -1102,6 +1118,7 @@ func Load(configPath string) (*Config, error) {
 	viper.SetDefault("daemon.agent.allowedAgents", []string{})
 	viper.SetDefault("daemon.agent.maxSessions", AgentDefaultMaxSessions)
 	viper.SetDefault("daemon.agent.captureInterval", AgentDefaultCapture)
+	viper.SetDefault("daemon.agent.historyDir", AgentDefaultHistoryDir)
 	applyEnvAliases()
 	if configPath != "" {
 		if err := viper.ReadInConfig(); err != nil {

@@ -1396,3 +1396,67 @@ func TestLogUploadRequiresCaptureCadence(t *testing.T) {
 		t.Fatal("unknown log level accepted")
 	}
 }
+
+func TestDaemonAgentConfigParsesAndValidates(t *testing.T) {
+	path := writeConfig(t, `
+[daemon]
+id = "host-1"
+metricsSecret = "metrics-secret"
+[daemon.agent]
+enabled = true
+secret = "agent-secret"
+cwd = "/tmp"
+allowedAgents = ["opencode", "omp"]
+maxSessions = 4
+captureInterval = "250ms"
+historyDir = "/tmp/maidcafe-agent"
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := cfg.Daemon.Agent
+	if !agent.Enabled || agent.Secret != "agent-secret" || agent.Cwd != "/tmp" ||
+		len(agent.AllowedAgents) != 2 || agent.AllowedAgents[0] != "opencode" ||
+		agent.MaxSessions != 4 || agent.CaptureInterval != 250*time.Millisecond ||
+		agent.HistoryDir != "/tmp/maidcafe-agent" {
+		t.Fatalf("unexpected agent config: %#v", agent)
+	}
+	if err := cfg.ValidateDaemon(); err != nil {
+		t.Fatal(err)
+	}
+
+	defaults, err := Load(writeConfig(t, `
+[daemon]
+id = "host-1"
+metricsSecret = "metrics-secret"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaults.Daemon.Agent.Enabled ||
+		defaults.Daemon.Agent.MaxSessions != AgentDefaultMaxSessions ||
+		defaults.Daemon.Agent.CaptureInterval != AgentDefaultCapture ||
+		defaults.Daemon.Agent.HistoryDir != AgentDefaultHistoryDir {
+		t.Fatalf("unexpected agent defaults: %#v", defaults.Daemon.Agent)
+	}
+	if err := defaults.ValidateDaemon(); err != nil {
+		t.Fatal(err)
+	}
+
+	bad := *cfg
+	bad.Daemon.Agent.AllowedAgents = []string{"not-an-agent"}
+	if err := bad.ValidateDaemon(); err == nil {
+		t.Fatal("expected unknown allowed agent to be rejected")
+	}
+	bad = *cfg
+	bad.Daemon.Agent.CaptureInterval = -time.Second
+	if err := bad.ValidateDaemon(); err == nil {
+		t.Fatal("expected negative capture interval to be rejected")
+	}
+	bad = *cfg
+	bad.Daemon.Agent.MaxSessions = AgentMaxSessionsLimit + 1
+	if err := bad.ValidateDaemon(); err == nil {
+		t.Fatal("expected oversized maxSessions to be rejected")
+	}
+}

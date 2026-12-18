@@ -12,8 +12,36 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"src.solsynth.dev/solsynth/maidcafe/internal/agent"
 	"src.solsynth.dev/solsynth/maidcafe/internal/config"
 )
+
+// Unified coding-agent HTTP surface. It serves provider-neutral structured/RPC
+// sessions from internal/agent alongside the daemon's tmux/process discovery
+// and hook sessions, under one /api/v1/agent API.
+const agentMaxBodyBytes = 64 << 20
+
+func (a *App) mountAgentRoutes(router *gin.Engine) {
+	router.GET("/api/v1/agent/health", a.handleAgentHealth)
+	router.GET("/api/v1/agent/capabilities", a.handleAgentCapabilities)
+	router.GET("/api/v1/agent/sessions", a.handleAgentSessions)
+	router.POST("/api/v1/agent/sessions", a.handleAgentStart)
+	router.GET("/api/v1/agent/sessions/:id", a.handleAgentSessionGet)
+	router.DELETE("/api/v1/agent/sessions/:id", a.handleAgentSessionDelete)
+	router.GET("/api/v1/agent/sessions/:id/events", a.handleAgentEvents)
+	router.POST("/api/v1/agent/sessions/:id/input", a.handleAgentInput)
+	router.POST("/api/v1/agent/sessions/:id/keys", a.handleAgentKeys)
+	router.POST("/api/v1/agent/sessions/:id/abort", a.handleAgentAbort)
+	router.PATCH("/api/v1/agent/sessions/:id/config", a.handleAgentConfig)
+	router.GET("/api/v1/agent/sessions/:id/commands", a.handleAgentCommands)
+	router.GET("/api/v1/agent/sessions/:id/complete", a.handleAgentComplete)
+	router.GET("/api/v1/agent/sessions/:id/preview", a.handleAgentPreview)
+	router.POST("/api/v1/agent/sessions/:id/files", a.handleAgentUpload)
+	router.GET("/api/v1/agent/sessions/:id/git/status", a.handleAgentGitStatus)
+	router.GET("/api/v1/agent/sessions/:id/git/diff", a.handleAgentGitDiff)
+	router.POST("/api/v1/agent/hooks", a.handleAgentHooks)
+}
 
 func agentExpectedSecret(policy config.AgentConfig, terminal config.TerminalConfig, metricsSecret string) string {
 	if policy.Secret != "" {
@@ -22,21 +50,12 @@ func agentExpectedSecret(policy config.AgentConfig, terminal config.TerminalConf
 	return terminalExpectedSecret(terminal, metricsSecret)
 }
 
-// authorizeAgentHTTP accepts the agent secret, then the terminal secret, then
-// metricsSecret — the same fallback chain the terminal uses.
-func (a *App) authorizeAgentHTTP(c *gin.Context, policy config.AgentConfig) bool {
-	secret, ok := bearerSecret(c.Request)
-	expected := agentExpectedSecret(policy, a.rt.Load().terminal, a.cfg.MetricsSecret)
-	if !ok || expected == "" || subtle.ConstantTimeCompare([]byte(secret), []byte(expected)) != 1 {
-		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"ok": false, "error": "unauthorized"})
-		return false
-	}
-	return true
-}
-
 func (a *App) agentGate(c *gin.Context) (config.AgentConfig, bool) {
 	policy := a.rt.Load().agent
-	if !a.authorizeAgentHTTP(c, policy) {
+	expected := agentExpectedSecret(policy, a.rt.Load().terminal, a.cfg.MetricsSecret)
+	secret, ok := bearerSecret(c.Request)
+	if !ok || expected == "" || subtle.ConstantTimeCompare([]byte(secret), []byte(expected)) != 1 {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"ok": false, "error": "unauthorized"})
 		return policy, false
 	}
 	if !policy.Enabled {
@@ -46,32 +65,30 @@ func (a *App) agentGate(c *gin.Context) (config.AgentConfig, bool) {
 	return policy, true
 }
 
-func agentWriteError(c *gin.Context, status int, err error) {
-	message := "request failed"
-	if err != nil {
-		message = err.Error()
+func writeAgentError(c *gin.Context, err error) {
+	if err == nil {
+		return
 	}
-	switch {
-	case errors.Is(err, errAgentNoCwd):
-		status = http.StatusBadRequest
-	case errors.Is(err, errAgentPathOutside):
-		status = http.StatusBadRequest
-	case errors.Is(err, errAgentNotInteractive):
-		status = http.StatusConflict
-	case errors.Is(err, errAgentNotManaged):
-		status = http.StatusConflict
-	case errors.Is(err, errAgentTooMany):
-		status = http.StatusTooManyRequests
-	case errors.Is(err, errAgentTmuxUnavailable):
-		status = http.StatusNotImplemented
+	status := agent.StatusOf(err)
+	if status == http.StatusInternalServerError {
+		switch {
+		case errors.Is(err, errAgentNoCwd), errors.Is(err, errAgentPathOutside):
+			status = http.StatusBadRequest
+		case errors.Is(err, errAgentNotInteractive), errors.Is(err, errAgentNotManaged):
+			status = http.StatusConflict
+		case errors.Is(err, errAgentTooMany):
+			status = http.StatusTooManyRequests
+		case errors.Is(err, errAgentTmuxUnavailable):
+			status = http.StatusNotImplemented
+		}
 	}
-	c.JSON(status, gin.H{"ok": false, "error": message})
+	c.JSON(status, gin.H{"ok": false, "error": err.Error()})
 }
 
-func readAgentJSON(c *gin.Context, limit int64, target any) bool {
+func (a *App) readAgentJSON(c *gin.Context, limit int64, target any) bool {
 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, limit+1))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": err.Error()})
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "read request body"})
 		return false
 	}
 	if int64(len(body)) > limit {
@@ -89,47 +106,6 @@ func readAgentJSON(c *gin.Context, limit int64, target any) bool {
 	return true
 }
 
-func (a *App) handleAgentHealth(c *gin.Context) {
-	policy, ok := a.agentGate(c)
-	if !ok {
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"ok":      true,
-		"module":  "maidagent",
-		"version": "1",
-		"tmux":    agentTmuxInstalled(),
-		"agents":  agentCatalogViews(policy),
-	})
-}
-
-func (a *App) handleAgentSessions(c *gin.Context) {
-	policy, ok := a.agentGate(c)
-	if !ok {
-		return
-	}
-	sessions, tmuxInstalled := a.agent.discover(c.Request.Context(), policy, false)
-	c.JSON(http.StatusOK, gin.H{
-		"ok":       true,
-		"tmux":     tmuxInstalled,
-		"agents":   agentCatalogViews(policy),
-		"sessions": sessions,
-	})
-}
-
-func (a *App) handleAgentSession(c *gin.Context) {
-	policy, ok := a.agentGate(c)
-	if !ok {
-		return
-	}
-	view, err := a.agent.resolveSession(c.Request.Context(), policy, c.Param("id"))
-	if err != nil {
-		agentWriteError(c, http.StatusNotFound, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"ok": true, "session": view})
-}
-
 func parseAgentWait(raw string) time.Duration {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -144,10 +120,143 @@ func parseAgentWait(raw string) time.Duration {
 	if wait < 0 {
 		wait = 0
 	}
-	if wait > agentLongPollMax {
-		wait = agentLongPollMax
+	if wait > 30*time.Second {
+		wait = 30 * time.Second
 	}
 	return wait
+}
+
+func (a *App) ownSession(id string) (agent.SessionView, bool) {
+	view, err := a.agentMgr.Get(id)
+	return view, err == nil
+}
+
+func (a *App) handleAgentHealth(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	health := a.agentMgr.Health()
+	c.JSON(http.StatusOK, gin.H{
+		"ok":       true,
+		"module":   "maidagent",
+		"version":  health.Version,
+		"tmux":     health.Tmux,
+		"backends": health.Backends,
+		"agents":   health.Agents,
+	})
+}
+
+func (a *App) handleAgentCapabilities(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	agentID := strings.TrimSpace(c.Query("agent"))
+	cwd := strings.TrimSpace(c.Query("cwd"))
+	refresh := strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "1") ||
+		strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "true")
+	var ids []string
+	if agentID == "" {
+		for _, spec := range agent.Catalog {
+			ids = append(ids, spec.ID)
+		}
+	} else {
+		ids = []string{agentID}
+	}
+	results := make([]agent.Capabilities, 0, len(ids))
+	for _, id := range ids {
+		caps, err := a.agentMgr.Capabilities(c.Request.Context(), id, cwd, refresh)
+		if err != nil {
+			writeAgentError(c, err)
+			return
+		}
+		results = append(results, caps)
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "capabilities": results})
+}
+
+func (a *App) handleAgentSessions(c *gin.Context) {
+	policy, ok := a.agentGate(c)
+	if !ok {
+		return
+	}
+	sessions := make([]any, 0, 8)
+	ownTmux := make(map[string]bool)
+	for _, view := range a.agentMgr.List() {
+		sessions = append(sessions, view)
+		if view.TmuxSession != "" {
+			ownTmux[view.TmuxSession] = true
+		}
+	}
+	discovered, tmuxInstalled := a.agent.discover(c.Request.Context(), policy, false)
+	for _, view := range discovered {
+		if view.TmuxSession != "" && ownTmux[view.TmuxSession] {
+			continue
+		}
+		sessions = append(sessions, view)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok": true, "sessions": sessions, "tmux": tmuxInstalled,
+		"agents": agentCatalogViews(policy),
+	})
+}
+
+func (a *App) handleAgentStart(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	var req agent.StartRequest
+	if !a.readAgentJSON(c, 1<<20, &req) {
+		return
+	}
+	view, err := a.agentMgr.Start(c.Request.Context(), req)
+	if err != nil {
+		writeAgentError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "session": view})
+}
+
+func (a *App) handleAgentSessionGet(c *gin.Context) {
+	policy, ok := a.agentGate(c)
+	if !ok {
+		return
+	}
+	id := c.Param("id")
+	if view, found := a.ownSession(id); found {
+		c.JSON(http.StatusOK, gin.H{"ok": true, "session": view})
+		return
+	}
+	view, err := a.agent.resolveSession(c.Request.Context(), policy, id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"ok": false, "error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "session": view})
+}
+
+func (a *App) handleAgentSessionDelete(c *gin.Context) {
+	policy, ok := a.agentGate(c)
+	if !ok {
+		return
+	}
+	id := c.Param("id")
+	if _, found := a.ownSession(id); found {
+		if err := a.agentMgr.Delete(id); err != nil {
+			writeAgentError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+		return
+	}
+	if _, err := a.agent.resolveSession(c.Request.Context(), policy, id); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"ok": false, "error": err.Error()})
+		return
+	}
+	if err := a.agent.deleteSession(c.Request.Context(), policy, id); err != nil {
+		writeAgentError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
 func (a *App) handleAgentEvents(c *gin.Context) {
@@ -155,9 +264,32 @@ func (a *App) handleAgentEvents(c *gin.Context) {
 	if !ok {
 		return
 	}
-	view, err := a.agent.resolveSession(c.Request.Context(), policy, c.Param("id"))
+	id := c.Param("id")
+	wait := parseAgentWait(c.Query("wait"))
+	if _, found := a.ownSession(id); found {
+		var since uint64
+		if raw := strings.TrimSpace(c.Query("since")); raw != "" {
+			parsed, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "since must be a non-negative integer"})
+				return
+			}
+			since = parsed
+		}
+		page, err := a.agentMgr.Events(c.Request.Context(), id, since, wait)
+		if err != nil {
+			writeAgentError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"ok": true, "cursor": page.Cursor, "events": page.Events,
+			"state": page.State, "commands": page.Commands,
+		})
+		return
+	}
+	view, err := a.agent.resolveSession(c.Request.Context(), policy, id)
 	if err != nil {
-		agentWriteError(c, http.StatusNotFound, err)
+		c.JSON(http.StatusNotFound, gin.H{"ok": false, "error": err.Error()})
 		return
 	}
 	a.agent.ensureCapture(c.Request.Context(), policy, view)
@@ -168,8 +300,7 @@ func (a *App) handleAgentEvents(c *gin.Context) {
 			since = parsed
 		}
 	}
-	wait := parseAgentWait(c.Query("wait"))
-	events, cursor := a.agent.events(c.Request.Context(), view.ID, since, wait)
+	events, cursor := a.agent.events(c.Request.Context(), id, since, wait)
 	if events == nil {
 		events = []agentEvent{}
 	}
@@ -181,16 +312,28 @@ func (a *App) handleAgentInput(c *gin.Context) {
 	if !ok {
 		return
 	}
-	view, err := a.agent.resolveSession(c.Request.Context(), policy, c.Param("id"))
-	if err != nil {
-		agentWriteError(c, http.StatusNotFound, err)
-		return
-	}
+	id := c.Param("id")
 	var req struct {
 		Text   string `json:"text"`
 		Submit *bool  `json:"submit"`
+		Mode   string `json:"mode"`
 	}
-	if !readAgentJSON(c, 2<<20, &req) {
+	if !a.readAgentJSON(c, 1<<20, &req) {
+		return
+	}
+	if _, found := a.ownSession(id); found {
+		if err := a.agentMgr.Input(c.Request.Context(), id, agent.InputRequest{
+			Text: req.Text, Submit: req.Submit, Mode: req.Mode,
+		}); err != nil {
+			writeAgentError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+		return
+	}
+	view, err := a.agent.resolveSession(c.Request.Context(), policy, id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"ok": false, "error": err.Error()})
 		return
 	}
 	submit := true
@@ -198,7 +341,7 @@ func (a *App) handleAgentInput(c *gin.Context) {
 		submit = *req.Submit
 	}
 	if err := a.agent.sendInput(c.Request.Context(), policy, view, req.Text, submit); err != nil {
-		agentWriteError(c, http.StatusInternalServerError, err)
+		writeAgentError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
@@ -209,55 +352,92 @@ func (a *App) handleAgentKeys(c *gin.Context) {
 	if !ok {
 		return
 	}
-	view, err := a.agent.resolveSession(c.Request.Context(), policy, c.Param("id"))
-	if err != nil {
-		agentWriteError(c, http.StatusNotFound, err)
-		return
-	}
+	id := c.Param("id")
 	var req struct {
 		Keys []string `json:"keys"`
 	}
-	if !readAgentJSON(c, 64<<10, &req) {
+	if !a.readAgentJSON(c, 64<<10, &req) {
+		return
+	}
+	if _, found := a.ownSession(id); found {
+		if err := a.agentMgr.Keys(c.Request.Context(), id, req.Keys); err != nil {
+			writeAgentError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+		return
+	}
+	view, err := a.agent.resolveSession(c.Request.Context(), policy, id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"ok": false, "error": err.Error()})
 		return
 	}
 	if err := a.agent.sendKeys(c.Request.Context(), policy, view, req.Keys); err != nil {
-		agentWriteError(c, http.StatusBadRequest, err)
+		writeAgentError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-func (a *App) handleAgentStart(c *gin.Context) {
+func (a *App) handleAgentAbort(c *gin.Context) {
 	policy, ok := a.agentGate(c)
 	if !ok {
 		return
 	}
-	var req struct {
-		Agent string `json:"agent"`
-		Cwd   string `json:"cwd"`
-		Title string `json:"title"`
-	}
-	if !readAgentJSON(c, 64<<10, &req) {
+	id := c.Param("id")
+	if _, found := a.ownSession(id); found {
+		if err := a.agentMgr.Abort(c.Request.Context(), id); err != nil {
+			writeAgentError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true})
 		return
 	}
-	view, err := a.agent.startSession(c.Request.Context(), policy, strings.TrimSpace(req.Agent), req.Cwd, req.Title)
+	view, err := a.agent.resolveSession(c.Request.Context(), policy, id)
 	if err != nil {
-		agentWriteError(c, http.StatusBadRequest, err)
+		c.JSON(http.StatusNotFound, gin.H{"ok": false, "error": err.Error()})
+		return
+	}
+	if view.TmuxPane != "" {
+		_ = a.agent.sendKeys(c.Request.Context(), policy, view, []string{"C-c"})
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (a *App) handleAgentConfig(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	id := c.Param("id")
+	if _, found := a.ownSession(id); !found {
+		c.JSON(http.StatusNotFound, gin.H{"ok": false, "error": "session not found"})
+		return
+	}
+	var patch agent.ConfigPatch
+	if !a.readAgentJSON(c, 64<<10, &patch) {
+		return
+	}
+	view, err := a.agentMgr.Configure(id, patch)
+	if err != nil {
+		writeAgentError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "session": view})
 }
 
-func (a *App) handleAgentDelete(c *gin.Context) {
-	policy, ok := a.agentGate(c)
-	if !ok {
+func (a *App) handleAgentCommands(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
 		return
 	}
-	if err := a.agent.deleteSession(c.Request.Context(), policy, c.Param("id")); err != nil {
-		agentWriteError(c, http.StatusBadRequest, err)
+	commands, err := a.agentMgr.Commands(c.Param("id"))
+	if err != nil {
+		writeAgentError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"ok": true})
+	if commands == nil {
+		commands = []agent.SlashCommand{}
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "commands": commands})
 }
 
 func (a *App) handleAgentComplete(c *gin.Context) {
@@ -265,20 +445,33 @@ func (a *App) handleAgentComplete(c *gin.Context) {
 	if !ok {
 		return
 	}
-	view, err := a.agent.resolveSession(c.Request.Context(), policy, c.Param("id"))
-	if err != nil {
-		agentWriteError(c, http.StatusNotFound, err)
-		return
-	}
+	id := c.Param("id")
 	limit := 50
 	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
 			limit = parsed
 		}
 	}
+	if _, found := a.ownSession(id); found {
+		entries, err := a.agentMgr.Complete(id, c.Query("path"), limit)
+		if err != nil {
+			writeAgentError(c, err)
+			return
+		}
+		if entries == nil {
+			entries = []agent.FileEntry{}
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "entries": entries})
+		return
+	}
+	view, err := a.agent.resolveSession(c.Request.Context(), policy, id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"ok": false, "error": err.Error()})
+		return
+	}
 	entries, err := agentComplete(view.Cwd, c.Query("path"), limit)
 	if err != nil {
-		agentWriteError(c, http.StatusBadRequest, err)
+		writeAgentError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "entries": entries})
@@ -289,14 +482,24 @@ func (a *App) handleAgentPreview(c *gin.Context) {
 	if !ok {
 		return
 	}
-	view, err := a.agent.resolveSession(c.Request.Context(), policy, c.Param("id"))
+	id := c.Param("id")
+	if _, found := a.ownSession(id); found {
+		file, err := a.agentMgr.Preview(id, c.Query("path"))
+		if err != nil {
+			writeAgentError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "file": file})
+		return
+	}
+	view, err := a.agent.resolveSession(c.Request.Context(), policy, id)
 	if err != nil {
-		agentWriteError(c, http.StatusNotFound, err)
+		c.JSON(http.StatusNotFound, gin.H{"ok": false, "error": err.Error()})
 		return
 	}
 	preview, err := agentPreviewFile(view.Cwd, c.Query("path"))
 	if err != nil {
-		agentWriteError(c, http.StatusBadRequest, err)
+		writeAgentError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "file": preview})
@@ -307,10 +510,12 @@ func (a *App) handleAgentUpload(c *gin.Context) {
 	if !ok {
 		return
 	}
-	view, err := a.agent.resolveSession(c.Request.Context(), policy, c.Param("id"))
-	if err != nil {
-		agentWriteError(c, http.StatusNotFound, err)
-		return
+	id := c.Param("id")
+	if _, found := a.ownSession(id); !found {
+		if _, err := a.agent.resolveSession(c.Request.Context(), policy, id); err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"ok": false, "error": err.Error()})
+			return
+		}
 	}
 	var req struct {
 		Name          string `json:"name"`
@@ -318,12 +523,18 @@ func (a *App) handleAgentUpload(c *gin.Context) {
 		Content       string `json:"content"`
 		ContentBase64 string `json:"content_base64"`
 	}
-	if !readAgentJSON(c, 12<<20, &req) {
+	if !a.readAgentJSON(c, 12<<20, &req) {
 		return
 	}
 	var data []byte
 	if strings.TrimSpace(req.ContentBase64) != "" {
-		decoded, err := base64.StdEncoding.DecodeString(req.ContentBase64)
+		encoded := strings.Map(func(r rune) rune {
+			if r == '\n' || r == '\r' || r == ' ' || r == '\t' {
+				return -1
+			}
+			return r
+		}, req.ContentBase64)
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "content_base64 is not valid base64"})
 			return
@@ -336,76 +547,78 @@ func (a *App) handleAgentUpload(c *gin.Context) {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"ok": false, "error": "file exceeds 8 MiB"})
 		return
 	}
+	if _, found := a.ownSession(id); found {
+		path, err := a.agentMgr.Upload(id, req.Name, req.Dir, data)
+		if err != nil {
+			writeAgentError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "path": path, "size": len(data)})
+		return
+	}
+	view, _ := a.agent.resolveSession(c.Request.Context(), policy, id)
 	path, err := agentUploadFile(view.Cwd, req.Dir, req.Name, data)
 	if err != nil {
-		agentWriteError(c, http.StatusBadRequest, err)
+		writeAgentError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "path": path, "size": len(data)})
 }
 
-func (a *App) handleAgentHook(c *gin.Context) {
-	policy, ok := a.agentGate(c)
-	if !ok {
+func (a *App) handleAgentGitStatus(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
 		return
 	}
-	var req struct {
-		SessionID string `json:"session_id"`
-		Agent     string `json:"agent"`
-		Title     string `json:"title"`
-		Cwd       string `json:"cwd"`
-		Event     *struct {
-			Kind   string       `json:"kind"`
-			Role   string       `json:"role"`
-			Text   string       `json:"text"`
-			Title  string       `json:"title"`
-			Images []agentImage `json:"images"`
-		} `json:"event"`
-	}
-	if !readAgentJSON(c, 16<<20, &req) {
+	id := c.Param("id")
+	status, err := a.agentMgr.GitStatus(c.Request.Context(), id)
+	if err != nil {
+		writeAgentError(c, err)
 		return
 	}
-	sessionID := strings.TrimSpace(req.SessionID)
-	if sessionID == "" {
-		if strings.TrimSpace(req.Agent) == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "agent is required when creating a hook session"})
+	c.JSON(http.StatusOK, gin.H{"ok": true, "status": status})
+}
+
+func (a *App) handleAgentGitDiff(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	id := c.Param("id")
+	untracked := false
+	if raw := strings.TrimSpace(c.Query("untracked")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "untracked must be a boolean"})
 			return
 		}
-		if !agentAllowed(policy, req.Agent) {
-			c.JSON(http.StatusForbidden, gin.H{"ok": false, "error": "agent is not allowed by daemon.agent.allowedAgents"})
-			return
-		}
-		view := a.agent.registerHookSession(req.Agent, req.Title, req.Cwd)
-		sessionID = view.ID
-	} else if strings.HasPrefix(sessionID, "hook:") {
-		a.agent.ensureHookMeta(sessionID, req.Agent, req.Title, req.Cwd)
-	} else if _, err := a.agent.resolveSession(c.Request.Context(), policy, sessionID); err != nil {
-		agentWriteError(c, http.StatusNotFound, err)
+		untracked = parsed
+	}
+	diff, err := a.agentMgr.GitDiff(c.Request.Context(), id, c.Query("path"), untracked)
+	if err != nil {
+		writeAgentError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "diff": diff})
+}
+
+func (a *App) handleAgentHooks(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	var req agent.HookRequest
+	if !a.readAgentJSON(c, 16<<20, &req) {
+		return
+	}
+	view, event, err := a.agentMgr.Hooks(req)
+	if err != nil {
+		writeAgentError(c, err)
 		return
 	}
 	var eventID int64
-	if req.Event != nil {
-		if len(req.Event.Images) > agentHookMaxImages {
-			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "too many images on one event"})
-			return
-		}
-		images := make([]agentImage, 0, len(req.Event.Images))
-		for _, image := range req.Event.Images {
-			clean, err := validateAgentImage(image)
-			if err != nil {
-				agentWriteError(c, http.StatusBadRequest, err)
-				return
-			}
-			images = append(images, clean)
-		}
-		event := a.agent.appendEvent(sessionID, agentEvent{
-			Kind:   strings.TrimSpace(req.Event.Kind),
-			Role:   strings.TrimSpace(req.Event.Role),
-			Text:   req.Event.Text,
-			Title:  req.Event.Title,
-			Images: images,
-		})
-		eventID = event.ID
+	if event.Cursor > 0 {
+		eventID = int64(event.Cursor)
 	}
-	c.JSON(http.StatusOK, gin.H{"ok": true, "session_id": sessionID, "event_id": eventID})
+	c.JSON(http.StatusOK, gin.H{
+		"ok": true, "session_id": view.ID, "event_id": eventID,
+		"session": view, "event": event,
+	})
 }

@@ -127,6 +127,11 @@ GET /health
   `os.Root`, with mutations gated separately by `allowWrite`. Off by default and
   available over the stdio transport as `files.*` actions; see
   [File API](#file-api).
+- Opt-in coding-agent module (`/api/v1/agent/...`) driving claude, codex,
+  antigravity, opencode, pi and omp through one provider-neutral session API:
+  persistent JSON-RPC for omp/pi, one-shot structured JSONL for
+  claude/codex/opencode, and tmux fallback. Off by default; see
+  [Coding-agent module](#coding-agent-module).
 - Opt-in privileged roots: a root declared `privileged = true` is written as
   root through the `maidkit-priv` helper, so a browser client can edit an nginx
   or Caddy configuration the daemon account cannot touch. The helper resolves a
@@ -571,6 +576,65 @@ The cloud terminates TLS and pumps the frames, so a relayed session passes
 through it in the clear: it can read every keystroke and every byte of output,
 including a password typed at a `sudo` prompt. Neither side persists a
 transcript — the audit entry is the session summary only.
+
+### Coding-agent module
+
+MaidKit's coding-agent workspace can use a daemon as its execution host, so a
+sandboxed or browser-based app does not need to spawn local CLIs. Enable it
+with `[daemon.agent]` (`enabled = true`; optional `secret`, `user`, `cwd`,
+`allowedAgents`, `maxSessions`, `captureInterval`, `historyDir`). For a local
+macOS install, run the daemon as the logged-in user (a launchd user agent) so
+it can read `~/.omp`, `~/.claude`, `~/.codex`, project folders and Homebrew
+binaries; point `historyDir` at a directory that account can write.
+
+Every agent exposes the same session contract regardless of how it is driven:
+
+- **`rpc`** — a long-lived `--mode rpc` process for omp/pi: resume by provider
+  session id, mid-turn `steer`/`follow_up`, live `set_model` and
+  `set_thinking_level`, protocol `abort`, and the live slash-command catalog.
+- **`structured`** — one streaming JSONL CLI turn per prompt for claude, codex
+  and opencode (`codex exec --json`, `opencode run --format json`, `claude -p
+  --output-format stream-json`), with follow-ups queued behind the running turn.
+- **`tmux`** — a detached `maidagent-*` session for antigravity and any agent
+  explicitly started with `backend = "tmux"`; pane output is polled at
+  `captureInterval` and status is inferred from activity.
+
+```text
+GET    /api/v1/agent/health
+GET    /api/v1/agent/capabilities?agent=&cwd=&refresh=
+GET    /api/v1/agent/sessions
+POST   /api/v1/agent/sessions          {"agent","cwd","title"?,"backend"?,"model"?,"reasoning_effort"?,"permission_mode"?}
+GET    /api/v1/agent/sessions/:id
+DELETE /api/v1/agent/sessions/:id
+GET    /api/v1/agent/sessions/:id/events?since=&wait=
+POST   /api/v1/agent/sessions/:id/input   {"text","submit"?,"mode"?:"prompt|steer|followUp"}
+POST   /api/v1/agent/sessions/:id/keys    {"keys":["C-c","Enter",...]}
+POST   /api/v1/agent/sessions/:id/abort
+PATCH  /api/v1/agent/sessions/:id/config  {"model"?,"reasoning_effort"?,"permission_mode"?,"title"?}
+GET    /api/v1/agent/sessions/:id/commands
+GET    /api/v1/agent/sessions/:id/complete?path=&limit=
+GET    /api/v1/agent/sessions/:id/preview?path=
+POST   /api/v1/agent/sessions/:id/files   {"name","dir"?,"content_base64"}
+GET    /api/v1/agent/sessions/:id/git/status
+GET    /api/v1/agent/sessions/:id/git/diff?path=&untracked=
+POST   /api/v1/agent/hooks              create a hook session or append a structured event
+```
+
+Authentication is the agent secret, falling back to the terminal secret and
+then `metricsSecret`. Events use one normalized timeline (`message`, `thinking`,
+`tool`, `todo`, `metrics`, `terminal`, `image`, `status`, `error`) with stable
+ids for tool updates and a monotonic `cursor`; `events?since=&wait=` long-polls
+for new entries (or session/command metadata changes). Session metadata and
+event logs persist under `historyDir` across daemon restarts; a saved provider
+session id resumes the agent on its next turn.
+
+Each session snapshot also carries a `hud` object for the client's status
+strip: `context_used` / `context_window` / `context_ratio` (latest prompt size
+and model window), `todos` (`{content, status, phase}` items), `queued_messages`
+and `tokens_per_second`. omp/pi refresh these from `get_state` (`contextUsage`,
+`todoPhases`, `queue_update`); codex/claude/opencode update them from todo tool
+calls and usage metrics. Todo changes also emit a stable `todo:hud` timeline
+event.
 
 ### File API
 
