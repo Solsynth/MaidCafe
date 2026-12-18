@@ -32,6 +32,7 @@ func (a *App) mountAgentRoutes(router *gin.Engine) {
 	router.GET("/api/v1/agent/sessions/:id", a.handleAgentSessionGet)
 	router.DELETE("/api/v1/agent/sessions/:id", a.handleAgentSessionDelete)
 	router.GET("/api/v1/agent/sessions/:id/events", a.handleAgentEvents)
+	router.GET("/api/v1/agent/sessions/:id/stream", a.handleAgentEventsStream)
 	router.POST("/api/v1/agent/sessions/:id/input", a.handleAgentInput)
 	router.POST("/api/v1/agent/sessions/:id/keys", a.handleAgentKeys)
 	router.POST("/api/v1/agent/sessions/:id/abort", a.handleAgentAbort)
@@ -309,6 +310,98 @@ func (a *App) handleAgentEvents(c *gin.Context) {
 		events = []agentEvent{}
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "events": events, "cursor": cursor})
+}
+
+// handleAgentEventsStream is the SSE form of GET /events. It keeps one
+// response open and pushes each event page as it changes, so clients do not
+// have to reissue long-polls. The page payload matches /events.
+func (a *App) handleAgentEventsStream(c *gin.Context) {
+	policy, ok := a.agentGate(c)
+	if !ok {
+		return
+	}
+	id := c.Param("id")
+	var since uint64
+	if raw := strings.TrimSpace(c.Query("since")); raw != "" {
+		parsed, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "since must be a non-negative integer"})
+			return
+		}
+		since = parsed
+	}
+	own := false
+	if _, found := a.ownSession(id); found {
+		own = true
+	} else {
+		view, err := a.agent.resolveSession(c.Request.Context(), policy, id)
+		if err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"ok": false, "error": err.Error()})
+			return
+		}
+		a.agent.ensureCapture(c.Request.Context(), policy, view)
+		a.agent.ensureWatcher(view)
+	}
+
+	w := c.Writer
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
+		_ = err
+	}
+	w.WriteHeader(http.StatusOK)
+	w.Flush()
+	if !writeSSEFrame(w, "hello", []byte(`{"stream":"agent-events","version":1}`)) {
+		return
+	}
+
+	cursor := since
+	const wait = 10 * time.Second
+	for {
+		if err := c.Request.Context().Err(); err != nil {
+			return
+		}
+		var payload gin.H
+		if own {
+			page, err := a.agentMgr.Events(c.Request.Context(), id, cursor, wait)
+			if err != nil {
+				writeAgentStreamError(w, err)
+				return
+			}
+			cursor = page.Cursor
+			payload = gin.H{
+				"ok": true, "cursor": page.Cursor, "events": page.Events,
+				"state": page.State, "commands": page.Commands,
+			}
+		} else {
+			events, next := a.agent.events(c.Request.Context(), id, int64(cursor), wait)
+			if c.Request.Context().Err() != nil {
+				return
+			}
+			if next > 0 {
+				cursor = uint64(next)
+			}
+			if events == nil {
+				events = []agentEvent{}
+			}
+			payload = gin.H{"ok": true, "cursor": cursor, "events": events}
+		}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		if !writeSSEFrame(w, "events", data) {
+			return
+		}
+	}
+}
+
+func writeAgentStreamError(w gin.ResponseWriter, err error) {
+	if data, marshalErr := json.Marshal(gin.H{"ok": false, "error": err.Error()}); marshalErr == nil {
+		_ = writeSSEFrame(w, "error", data)
+	}
 }
 
 func (a *App) handleAgentInput(c *gin.Context) {

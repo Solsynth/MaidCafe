@@ -1,11 +1,14 @@
 package daemon
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -200,6 +203,61 @@ func TestAgentHTTPHookEventsFilesAndDelete(t *testing.T) {
 	status, _ = agentRequest(t, http.MethodGet, base+"/api/v1/agent/sessions/"+id, "metrics-secret", nil)
 	if status != http.StatusNotFound {
 		t.Fatalf("get after delete = %d", status)
+	}
+}
+
+func TestAgentHTTPEventsSSE(t *testing.T) {
+	_, base := agentDaemon(t, nil)
+	cwd := t.TempDir()
+	status, body := agentRequest(t, http.MethodPost, base+"/api/v1/agent/hooks", "metrics-secret", map[string]any{
+		"agent": "omp", "cwd": cwd, "title": "SSE test",
+		"event": map[string]any{"kind": "message", "role": "assistant", "text": "hello"},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("hooks create = %d %v", status, body)
+	}
+	session, _ := body["session"].(map[string]any)
+	id, _ := session["id"].(string)
+	if id == "" {
+		t.Fatalf("hook session = %v", session)
+	}
+	request, err := http.NewRequest(http.MethodGet, base+"/api/v1/agent/sessions/"+id+"/stream?since=0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer metrics-secret")
+	request.Header.Set("Accept", "text/event-stream")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("stream status = %d", response.StatusCode)
+	}
+	if ct := response.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("stream Content-Type = %q", ct)
+	}
+	reader := bufio.NewReader(response.Body)
+	event, data := readSSEFrame(t, reader, 2*time.Second)
+	if event != "hello" {
+		t.Fatalf("first frame = %q %s", event, data)
+	}
+	event, data = readSSEFrame(t, reader, 2*time.Second)
+	if event != "events" {
+		t.Fatalf("events frame = %q %s", event, data)
+	}
+	var page struct {
+		Cursor uint64 `json:"cursor"`
+		Events []struct {
+			Text string `json:"text"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal(data, &page); err != nil {
+		t.Fatalf("events payload: %v (%s)", err, data)
+	}
+	if len(page.Events) != 1 || page.Events[0].Text != "hello" {
+		t.Fatalf("events payload = %s", data)
 	}
 }
 
