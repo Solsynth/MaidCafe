@@ -336,10 +336,13 @@ func (m *Manager) pathEnvForUser(username string) string {
 // resolveBinary locates one of the agent's executables on this host.
 func (m *Manager) resolveBinary(spec AgentSpec) (string, error) {
 	policy := m.policy()
+	var userErr error
 	if policy.User != "" {
-		if binary, err := m.resolveBinaryAsUser(spec, policy.User); err == nil {
+		binary, err := m.resolveBinaryAsUser(spec, policy.User)
+		if err == nil {
 			return binary, nil
 		}
+		userErr = err
 	}
 	pathEnv := m.pathEnvForUser(policy.User)
 	for _, candidate := range spec.Binaries {
@@ -348,6 +351,9 @@ func (m *Manager) resolveBinary(spec AgentSpec) (string, error) {
 		}
 	}
 	if policy.User != "" {
+		if userErr != nil && userErr.Error() != "not found" {
+			return "", fmt.Errorf("none of %s is installed for user %s (%v)", strings.Join(spec.Binaries, ", "), policy.User, userErr)
+		}
 		return "", fmt.Errorf("none of %s is installed for user %s", strings.Join(spec.Binaries, ", "), policy.User)
 	}
 	return "", fmt.Errorf("none of %s is installed on this host", strings.Join(spec.Binaries, ", "))
@@ -356,20 +362,30 @@ func (m *Manager) resolveBinary(spec AgentSpec) (string, error) {
 func (m *Manager) resolveBinaryAsUser(spec AgentSpec, username string) (string, error) {
 	shell := userLoginShell(username)
 	extraPath := userBinPaths(username)
+	var lastStderr string
+	probes := [][2]string{
+		{"/bin/sh", "-c"},
+		{shell, "-lc"},
+		{shell, "-ilc"},
+	}
 	for _, candidate := range spec.Binaries {
 		script := fmt.Sprintf(
 			"export PATH=%s:\"$PATH\"; command -v %s",
 			shellQuote(extraPath),
 			shellQuote(candidate),
 		)
-		for _, flag := range []string{"-ilc", "-lc"} {
+		for _, probe := range probes {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", username, shell, flag, script)
-			var stdout bytes.Buffer
+			cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", username, probe[0], probe[1], script)
+			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
 			err := cmd.Run()
 			cancel()
 			if err != nil {
+				if msg := trimSpace(stderr.String()); msg != "" {
+					lastStderr = msg
+				}
 				continue
 			}
 			for _, line := range strings.Split(stdout.String(), "\n") {
@@ -379,6 +395,9 @@ func (m *Manager) resolveBinaryAsUser(spec AgentSpec, username string) (string, 
 				}
 			}
 		}
+	}
+	if lastStderr != "" {
+		return "", fmt.Errorf("sudo: %s", lastStderr)
 	}
 	return "", fmt.Errorf("not found")
 }
