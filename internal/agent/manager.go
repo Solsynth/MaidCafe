@@ -282,6 +282,57 @@ func isExecutableFile(path string) bool {
 	return info.Mode().Perm()&0o111 != 0
 }
 
+func userBinPaths(username string) string {
+	var dirs []string
+	if username != "" {
+		if u, err := user.Lookup(username); err == nil && trimSpace(u.HomeDir) != "" {
+			home := u.HomeDir
+			dirs = append(dirs,
+				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, ".bun", "bin"),
+				filepath.Join(home, ".cargo", "bin"),
+				filepath.Join(home, ".npm-global", "bin"),
+				filepath.Join(home, "bin"),
+				filepath.Join(home, "go", "bin"),
+			)
+		}
+	}
+	dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin")
+	return joinSearchPaths(dirs...)
+}
+
+func userLoginShell(username string) string {
+	if username != "" {
+		if data, err := os.ReadFile("/etc/passwd"); err == nil {
+			prefix := username + ":"
+			for _, line := range strings.Split(string(data), "\n") {
+				if !strings.HasPrefix(line, prefix) {
+					continue
+				}
+				fields := strings.Split(line, ":")
+				if len(fields) >= 7 {
+					shell := trimSpace(fields[6])
+					if shell != "" && !strings.HasSuffix(shell, "nologin") && !strings.HasSuffix(shell, "/false") {
+						return shell
+					}
+				}
+				break
+			}
+		}
+	}
+	if shell := trimSpace(os.Getenv("SHELL")); shell != "" {
+		return shell
+	}
+	return "/bin/sh"
+}
+
+func (m *Manager) pathEnvForUser(username string) string {
+	if username == "" {
+		return m.pathEnv()
+	}
+	return joinSearchPaths(userBinPaths(username), m.pathEnv())
+}
+
 // resolveBinary locates one of the agent's executables on this host.
 func (m *Manager) resolveBinary(spec AgentSpec) (string, error) {
 	policy := m.policy()
@@ -290,7 +341,7 @@ func (m *Manager) resolveBinary(spec AgentSpec) (string, error) {
 			return binary, nil
 		}
 	}
-	pathEnv := m.pathEnv()
+	pathEnv := m.pathEnvForUser(policy.User)
 	for _, candidate := range spec.Binaries {
 		if binary := lookPathIn(candidate, pathEnv); binary != "" {
 			return binary, nil
@@ -303,24 +354,29 @@ func (m *Manager) resolveBinary(spec AgentSpec) (string, error) {
 }
 
 func (m *Manager) resolveBinaryAsUser(spec AgentSpec, username string) (string, error) {
-	shell := trimSpace(os.Getenv("SHELL"))
-	if shell == "" {
-		shell = "/bin/sh"
-	}
+	shell := userLoginShell(username)
+	extraPath := userBinPaths(username)
 	for _, candidate := range spec.Binaries {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		cmd := exec.CommandContext(ctx, "sudo", "-H", "-u", username, shell, "-lc", "command -v "+shellQuote(candidate))
-		var stdout bytes.Buffer
-		cmd.Stdout = &stdout
-		err := cmd.Run()
-		cancel()
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(stdout.String(), "\n") {
-			line = trimSpace(line)
-			if line != "" && strings.HasPrefix(line, "/") {
-				return line, nil
+		script := fmt.Sprintf(
+			"export PATH=%s:\"$PATH\"; command -v %s",
+			shellQuote(extraPath),
+			shellQuote(candidate),
+		)
+		for _, flag := range []string{"-ilc", "-lc"} {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", username, shell, flag, script)
+			var stdout bytes.Buffer
+			cmd.Stdout = &stdout
+			err := cmd.Run()
+			cancel()
+			if err != nil {
+				continue
+			}
+			for _, line := range strings.Split(stdout.String(), "\n") {
+				line = trimSpace(line)
+				if line != "" && strings.HasPrefix(line, "/") {
+					return line, nil
+				}
 			}
 		}
 	}
@@ -333,8 +389,12 @@ func (m *Manager) command(binary string, args []string, cwd string) *exec.Cmd {
 	policy := m.policy()
 	var cmd *exec.Cmd
 	if policy.User != "" {
-		wrapped := []string{"-H", "-u", policy.User}
-		if path := m.pathEnv(); path != "" {
+		wrapped := []string{"-n", "-H", "-u", policy.User}
+		extra := ""
+		if filepath.IsAbs(binary) {
+			extra = filepath.Dir(binary)
+		}
+		if path := joinSearchPaths(extra, m.pathEnvForUser(policy.User)); path != "" {
 			wrapped = append(wrapped, "PATH="+path)
 		}
 		wrapped = append(wrapped, binary)
