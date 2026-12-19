@@ -71,6 +71,23 @@ func (m *Manager) Capabilities(ctx context.Context, agentID, cwd string, refresh
 	if cwd == "" {
 		cwd = homeDirFor(m.policy().User)
 	}
+	if cwd != "" && isScratchpadDir(cwd) {
+		_ = m.ensureDir(cwd)
+	}
+	if cwd != "" {
+		if info, err := os.Stat(cwd); err != nil || !info.IsDir() {
+			fallback := homeDirFor(m.policy().User)
+			if fallback != "" {
+				if info, err := os.Stat(fallback); err == nil && info.IsDir() {
+					cwd = fallback
+				} else {
+					cwd = os.TempDir()
+				}
+			} else {
+				cwd = os.TempDir()
+			}
+		}
+	}
 	cacheKey := agentID + "\x00" + cwd
 	if !refresh {
 		m.capMu.Lock()

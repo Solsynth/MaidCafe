@@ -614,6 +614,30 @@ func joinBackends(backends []Backend) string {
 	return strings.Join(values, ", ")
 }
 
+func isScratchpadDir(cwd string) bool {
+	clean := filepath.Clean(cwd)
+	return strings.HasPrefix(clean, "/tmp/maidagent-") && !strings.Contains(clean[len("/tmp/"):], string(os.PathSeparator))
+}
+
+func (m *Manager) ensureDir(cwd string) error {
+	policy := m.policy()
+	if policy.User != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", policy.User, "mkdir", "-p", cwd)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			if msg := trimSpace(stderr.String()); msg != "" {
+				return fmt.Errorf("%s", msg)
+			}
+			return err
+		}
+		return nil
+	}
+	return os.MkdirAll(cwd, 0o755)
+}
+
 func (m *Manager) resolveCwd(raw string, createIfMissing bool) (string, error) {
 	policy := m.policy()
 	cwd := trimSpace(raw)
@@ -638,8 +662,8 @@ func (m *Manager) resolveCwd(raw string, createIfMissing bool) (string, error) {
 	cwd = filepath.Clean(cwd)
 	info, err := os.Stat(cwd)
 	if err != nil {
-		if os.IsNotExist(err) && createIfMissing {
-			if mkErr := os.MkdirAll(cwd, 0o755); mkErr != nil {
+		if os.IsNotExist(err) && (createIfMissing || isScratchpadDir(cwd)) {
+			if mkErr := m.ensureDir(cwd); mkErr != nil {
 				return "", NewError(400, "could not create working directory %q: %v", cwd, mkErr)
 			}
 			return cwd, nil
