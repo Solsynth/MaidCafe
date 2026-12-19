@@ -21,19 +21,20 @@ import (
 )
 
 type Config struct {
-	App       AppConfig       `mapstructure:"app"`
-	HTTP      HTTPConfig      `mapstructure:"http"`
-	Database  DatabaseConfig  `mapstructure:"database"`
-	Auth      AuthConfig      `mapstructure:"auth"`
-	Discovery DiscoveryConfig `mapstructure:"discovery"`
-	Workspace WorkspaceConfig `mapstructure:"workspace"`
-	Eventbus  EventbusConfig  `mapstructure:"eventbus"`
-	Ring      RingConfig      `mapstructure:"ring"`
-	GRPC      GRPCConfig      `mapstructure:"grpc"`
-	Cloud     CloudConfig     `mapstructure:"cloud"`
-	Daemon    DaemonConfig    `mapstructure:"daemon"`
-	Web       WebConfig       `mapstructure:"web"`
-	Handoff   HandoffConfig   `mapstructure:"handoff"`
+	App        AppConfig        `mapstructure:"app"`
+	HTTP       HTTPConfig       `mapstructure:"http"`
+	Database   DatabaseConfig   `mapstructure:"database"`
+	Auth       AuthConfig       `mapstructure:"auth"`
+	Discovery  DiscoveryConfig  `mapstructure:"discovery"`
+	Workspace  WorkspaceConfig  `mapstructure:"workspace"`
+	Eventbus   EventbusConfig   `mapstructure:"eventbus"`
+	Ring       RingConfig       `mapstructure:"ring"`
+	GRPC       GRPCConfig       `mapstructure:"grpc"`
+	GRPCServer GRPCServerConfig `mapstructure:"grpcServer"`
+	Cloud      CloudConfig      `mapstructure:"cloud"`
+	Daemon     DaemonConfig     `mapstructure:"daemon"`
+	Web        WebConfig        `mapstructure:"web"`
+	Handoff    HandoffConfig    `mapstructure:"handoff"`
 }
 
 // WebConfig mounts the built console (internal/cloud/web/dist) on the cloud
@@ -76,6 +77,27 @@ type DiscoveryConfig struct {
 	Service string `mapstructure:"service"`
 	// WorkspaceService is the registry name of the workspace service (Valve).
 	WorkspaceService string `mapstructure:"workspaceService"`
+	// Register opts this cloud instance into Blade discovery. The cloud
+	// advertises its public HTTP endpoint and internal mTLS gRPC endpoint so
+	// fleet services (Persona) can resolve it by service name.
+	Register             bool   `mapstructure:"register"`
+	RegisterService      string `mapstructure:"registerService"`
+	RegisterInstanceID   string `mapstructure:"registerInstanceId"`
+	RegisterHTTPEndpoint string `mapstructure:"registerHttpEndpoint"`
+	RegisterGRPCEndpoint string `mapstructure:"registerGrpcEndpoint"`
+	RegisterLeaseSeconds int    `mapstructure:"registerLeaseSeconds"`
+	RegisterWeight       int    `mapstructure:"registerWeight"`
+}
+
+// GRPCServerConfig configures MaidCafe cloud's own gRPC listeners. The public
+// daemon gRPC service shares the public HTTP listener/port; the internal
+// service-to-service API listens on InternalListen and requires mTLS.
+type GRPCServerConfig struct {
+	InternalListen  string   `mapstructure:"internalListen"`
+	ServerCertFile  string   `mapstructure:"serverCertFile"`
+	ServerKeyFile   string   `mapstructure:"serverKeyFile"`
+	ClientCAFile    string   `mapstructure:"clientCAFile"`
+	AllowedServices []string `mapstructure:"allowedServices"`
 }
 
 type CloudConfig struct {
@@ -101,6 +123,11 @@ type HTTPConfig struct {
 	// (e.g. a MaidKit web build) must be listed here. A request without an
 	// Origin header is always accepted.
 	AllowedOrigins []string `mapstructure:"allowedOrigins"`
+	// TLSCertFile/TLSKeyFile serve the public HTTP listener over TLS with ALPN
+	// h2, so the same port carries both web traffic and the public daemon gRPC
+	// stream. Empty keeps plaintext HTTP (e.g. behind an edge proxy).
+	TLSCertFile string `mapstructure:"tlsCertFile"`
+	TLSKeyFile  string `mapstructure:"tlsKeyFile"`
 }
 type DatabaseConfig struct {
 	DSN string `mapstructure:"dsn"`
@@ -242,6 +269,16 @@ type DaemonConfig struct {
 	Priv        PrivConfig `mapstructure:"priv"`
 	CloudURL    string     `mapstructure:"cloudUrl"`
 	CloudSecret string     `mapstructure:"cloudSecret"`
+	// CloudTransport selects how the daemon reaches the cloud for the agent
+	// relay: "auto" prefers gRPC and falls back to HTTPS polling, "grpc" uses
+	// only the gRPC stream, "http" uses only the legacy HTTPS polling routes.
+	CloudTransport string `mapstructure:"cloudTransport"`
+	// CloudGRPCURL is the public daemon gRPC endpoint (host:port). Empty
+	// derives it from CloudURL (port 443 for https).
+	CloudGRPCURL        string `mapstructure:"cloudGrpcUrl"`
+	CloudGRPCTLS        bool   `mapstructure:"cloudGrpcTls"`
+	CloudGRPCCAFile     string `mapstructure:"cloudGrpcCaFile"`
+	CloudGRPCServerName string `mapstructure:"cloudGrpcServerName"`
 	// LogsUploadEnabled opts the daemon into outbound log upload. It is
 	// deliberately false by default because logs may contain secrets.
 	LogsUploadEnabled    bool          `mapstructure:"logsUploadEnabled"`
@@ -1039,6 +1076,20 @@ func Load(configPath string) (*Config, error) {
 	viper.SetDefault("discovery.target", "")
 	viper.SetDefault("discovery.service", "stargate")
 	viper.SetDefault("discovery.workspaceService", "valve")
+	viper.SetDefault("discovery.register", true)
+	viper.SetDefault("discovery.registerService", "maidcafe")
+	viper.SetDefault("discovery.registerInstanceId", "")
+	viper.SetDefault("discovery.registerHttpEndpoint", "")
+	viper.SetDefault("discovery.registerGrpcEndpoint", "")
+	viper.SetDefault("discovery.registerLeaseSeconds", 30)
+	viper.SetDefault("discovery.registerWeight", 1)
+	viper.SetDefault("grpcServer.internalListen", "")
+	viper.SetDefault("grpcServer.serverCertFile", "")
+	viper.SetDefault("grpcServer.serverKeyFile", "")
+	viper.SetDefault("grpcServer.clientCAFile", "")
+	viper.SetDefault("grpcServer.allowedServices", []string{})
+	viper.SetDefault("http.tlsCertFile", "")
+	viper.SetDefault("http.tlsKeyFile", "")
 	viper.SetDefault("auth.tlsSkipVerify", false)
 	viper.SetDefault("workspace.tlsSkipVerify", false)
 	viper.SetDefault("eventbus.url", "")
@@ -1065,6 +1116,11 @@ func Load(configPath string) (*Config, error) {
 	viper.SetDefault("daemon.updateCheckInterval", 6*time.Hour)
 	viper.SetDefault("daemon.cloudUrl", "https://mk.solsynth.dev")
 	viper.SetDefault("daemon.cloudSecret", "")
+	viper.SetDefault("daemon.cloudTransport", "auto")
+	viper.SetDefault("daemon.cloudGrpcUrl", "")
+	viper.SetDefault("daemon.cloudGrpcTls", true)
+	viper.SetDefault("daemon.cloudGrpcCaFile", "")
+	viper.SetDefault("daemon.cloudGrpcServerName", "")
 	viper.SetDefault("daemon.metricsInterval", time.Minute)
 	viper.SetDefault("daemon.streamInterval", time.Second)
 	viper.SetDefault("daemon.containersInterval", 5*time.Second)
@@ -1485,6 +1541,25 @@ func (c *Config) ValidateCloud() error {
 	if err := validatePort(c.HTTP.Port); err != nil {
 		return fmt.Errorf("http.port: %w", err)
 	}
+	if (strings.TrimSpace(c.HTTP.TLSCertFile) == "") != (strings.TrimSpace(c.HTTP.TLSKeyFile) == "") {
+		return fmt.Errorf("http.tlsCertFile and http.tlsKeyFile must be set together")
+	}
+	if strings.TrimSpace(c.GRPCServer.InternalListen) != "" {
+		if _, _, err := net.SplitHostPort(c.GRPCServer.InternalListen); err != nil {
+			return fmt.Errorf("grpcServer.internalListen: %w", err)
+		}
+		if strings.TrimSpace(c.GRPCServer.ServerCertFile) == "" || strings.TrimSpace(c.GRPCServer.ServerKeyFile) == "" || strings.TrimSpace(c.GRPCServer.ClientCAFile) == "" {
+			return fmt.Errorf("grpcServer.internalListen requires serverCertFile, serverKeyFile and clientCAFile")
+		}
+	}
+	if c.Discovery.Register {
+		if c.Discovery.RegisterLeaseSeconds < 3 {
+			return fmt.Errorf("discovery.registerLeaseSeconds must be at least 3")
+		}
+		if c.Discovery.RegisterWeight < 1 {
+			return fmt.Errorf("discovery.registerWeight must be greater than zero")
+		}
+	}
 	for i, origin := range c.HTTP.AllowedOrigins {
 		if err := validateOriginPattern(origin); err != nil {
 			return fmt.Errorf("http.allowedOrigins[%d] %w", i, err)
@@ -1815,6 +1890,11 @@ func (c *Config) ValidateDaemon() error {
 	}
 	if err := ValidateCloudURL(c.Daemon.CloudURL); err != nil {
 		return fmt.Errorf("daemon.cloudUrl %w", err)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Daemon.CloudTransport)) {
+	case "", "auto", "grpc", "http":
+	default:
+		return fmt.Errorf("daemon.cloudTransport must be auto, grpc or http")
 	}
 	if c.Daemon.Terminal.Relay.Enabled {
 		// The relay is outbound to the cloud: without a cloud endpoint and

@@ -168,6 +168,26 @@ type Credential struct {
 	LastUsedAt  *time.Time
 }
 
+// AgentOperation is one durable workstation-agent request relayed through the
+// cloud to a daemon. It is the source of truth for both the gRPC stream and
+// the legacy HTTPS polling transport.
+type AgentOperation struct {
+	ID             string         `gorm:"type:char(36);primaryKey"`
+	DaemonID       string         `gorm:"size:191;index;not null"`
+	AccountID      string         `gorm:"size:191;index;not null"`
+	WorkspaceID    string         `gorm:"size:191;index;not null"`
+	Kind           string         `gorm:"size:32;not null"`
+	Payload        datatypes.JSON `gorm:"type:json;not null"`
+	Status         string         `gorm:"size:16;not null;index"`
+	LeaseUntil     *time.Time
+	Result         datatypes.JSON `gorm:"type:json"`
+	Error          string         `gorm:"size:2048"`
+	TimeoutSeconds int
+	DeadlineAt     time.Time `gorm:"index;not null"`
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
 // TerminalSession is one cloud-relayed interactive terminal. The row is
 // authorization, audit and admin visibility only: PTY bytes never touch the
 // database. The plain ticket is shown once at creation; only its SHA-256 hex

@@ -7,6 +7,14 @@ metricsHistoryPath = "/var/lib/maidcafe/metrics"
 metricsRetentionDays = 7
 cloudUrl = "https://mk.solsynth.dev"
 cloudSecret = "replace-with-cloud-issued-secret"
+# Agent operation relay transport: auto prefers gRPC and falls back to the
+# legacy HTTPS polling routes; grpc uses only the stream; http uses only HTTPS.
+cloudTransport = "auto"
+# Public daemon gRPC endpoint (host:port). Empty derives it from cloudUrl.
+# cloudGrpcUrl = "mk.solsynth.dev:443"
+cloudGrpcTls = true
+# cloudGrpcCaFile = "/etc/maidcafe/cloud-ca.crt"
+# cloudGrpcServerName = "mk.solsynth.dev"
 metricsInterval = "1m"
 # One <kind>.toml fragment per configured alarm, merged at load. Alarms are
 # evaluated locally against each metric sample; the daemon reports a
@@ -273,13 +281,15 @@ allowWrite = false
 # Per-listing cap; a larger directory is reported with truncated = true.
 # maxListEntries = 5000
 
-# Opt-in coding-agent module (`maidagent`) at /api/v1/agent/*. It drives
-# codex, claude, antigravity (agy), opencode, pi and oh-my-pi over one session
-# API: persistent JSON-RPC (omp/pi), one-shot structured JSONL
-# (claude/codex/opencode), ACP (agy/opencode), direct PTY attach and tmux
-# sessions/discovery. Capabilities, file helpers, git status/diff and persisted
-# structured session history are included. Off by default: enabling it lets a
-# credential holder run agents and type into the account's tmux panes.
+# Opt-in coding-agent module (`maidagent`) at /api/v1/agent/*. It discovers
+# coding agents (codex, claude, antigravity, opencode, pi, oh-my-pi) running in
+# tmux on this host, streams their captured terminal output, forwards input and
+# key presses, and serves the file helpers (path completion, preview, upload)
+# the GUI needs. It can also start a new agent in a managed tmux session
+# (`maidagent-*`), and run one-shot non-interactive harness calls (opencode,
+# codex, claude) for simple tasks. Persona relays agent operations through
+# MaidCafe cloud to this module. Off by default: enabling it lets a credential
+# holder run agents and type into the account's tmux panes.
 [daemon.agent]
 enabled = false
 # Optional dedicated credential. Empty accepts the terminal secret, then

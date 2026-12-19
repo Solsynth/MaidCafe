@@ -3,6 +3,11 @@ name = "MaidCafe"
 
 [http]
 port = "8080"
+# The public listener also carries the daemon gRPC stream over HTTP/2.
+# Serve TLS here (ALPN h2) or terminate TLS at an edge proxy that forwards
+# HTTP/2/h2c to this port.
+# tlsCertFile = "Keys/http.crt"
+# tlsKeyFile = "Keys/http.key"
 # Browser origins allowed to open the cloud's WebSocket terminal socket
 # (GET /api/daemons/<id>/terminal), matched with path.Match against the Origin
 # host. Empty allows same-host origins only, so a MaidKit web build served from
@@ -51,6 +56,16 @@ dsn = "host=postgres user=maidcafe password=change-me dbname=maidcafe port=5432 
 # clientCertFile = "Keys/maidcafe.crt"
 # clientKeyFile = "Keys/maidcafe.key"
 
+[grpcServer]
+# Internal mTLS gRPC server used by Persona and other fleet services. Requires
+# a server certificate/key and the client CA that verifies callers.
+# internalListen = ":7202"
+# serverCertFile = "Keys/maidcafe.crt"
+# serverKeyFile = "Keys/maidcafe.key"
+# clientCAFile = "Keys/ca.crt"
+# Optional allowlist of client certificate identities allowed to call.
+# allowedServices = ["persona"]
+
 [discovery]
 # Blade service registry (DyServiceDiscoveryService). The dial follows the
 # target scheme: grpc:// is plaintext, grpcs:// and https:// are TLS, and a
@@ -64,6 +79,14 @@ target = "blade:7001"
 service = "stargate"
 # Registry name of the workspace service (DyWorkspaceService).
 workspaceService = "valve"
+# Join Blade discovery so Persona can resolve this cloud by service name.
+# Advertises the public HTTP endpoint and the internal mTLS gRPC endpoint.
+register = true
+registerService = "maidcafe"
+# registerHttpEndpoint = "http://maidcafe:8080"
+# registerGrpcEndpoint = "maidcafe:7202"
+registerLeaseSeconds = 30
+registerWeight = 1
 
 [auth]
 # Turns off peer verification for the auth dial. With [grpc] caFile set this

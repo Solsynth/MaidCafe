@@ -3,13 +3,19 @@ package main
 import (
 	"context"
 	"flag"
+	"log/slog"
+	"net"
 	"net/http"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
+	"google.golang.org/grpc"
 	"src.solsynth.dev/solsynth/maidcafe/internal/cloud"
 	"src.solsynth.dev/solsynth/maidcafe/internal/config"
 	"src.solsynth.dev/solsynth/maidcafe/internal/database"
@@ -18,6 +24,7 @@ import (
 	"src.solsynth.dev/solsynth/maidcafe/internal/server"
 	dyauth "src.solsynth.dev/sosys/lighthouse/shared/pkg/auth"
 	"src.solsynth.dev/sosys/lighthouse/shared/platform/discovery"
+	gen "src.solsynth.dev/sosys/lighthouse/shared/proto"
 )
 
 func main() {
@@ -110,6 +117,7 @@ func main() {
 	router := server.NewRouter(cfg, svc, authenticator)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	go svc.RunAgentRelay(ctx)
 
 	// Metric retention: prune rows older than each workspace's
 	// metrics_retention_days quota, once at startup then hourly.
@@ -128,6 +136,21 @@ func main() {
 				return
 			case <-ticker.C:
 				prune()
+			}
+		}
+	}()
+	// Agent operations: expire overdue requests and release stale leases.
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				if err := svc.ExpireAgentOperations(ctx, now.UTC()); err != nil {
+					log.Warn().Err(err).Msg("agent operation expiry sweep")
+				}
 			}
 		}
 	}()
@@ -185,21 +208,115 @@ func main() {
 		}
 	}()
 
+	// Internal mTLS gRPC server for Persona / fleet services.
+	var internalGRPC *grpc.Server
+	if strings.TrimSpace(cfg.GRPCServer.InternalListen) != "" {
+		internalGRPC, err = cloud.NewInternalGRPCServer(svc, cfg.GRPCServer)
+		if err != nil {
+			log.Fatal().Err(err).Msg("initialize internal grpc server")
+		}
+		lis, listenErr := net.Listen("tcp", cfg.GRPCServer.InternalListen)
+		if listenErr != nil {
+			log.Fatal().Err(listenErr).Msg("listen internal grpc")
+		}
+		go func() {
+			if err := internalGRPC.Serve(lis); err != nil && err != grpc.ErrServerStopped {
+				log.Error().Err(err).Msg("internal grpc server")
+			}
+		}()
+		log.Info().Str("addr", lis.Addr().String()).Msg("internal mTLS gRPC server listening")
+	}
+
+	// Public daemon gRPC shares the public HTTP listener/port.
+	publicGRPC := cloud.NewPublicGRPCServer(svc)
+	multiplexed := cloud.PublicMultiplexHandler(publicGRPC, router)
+	var publicHandler http.Handler = multiplexed
+	useTLS := strings.TrimSpace(cfg.HTTP.TLSCertFile) != "" && strings.TrimSpace(cfg.HTTP.TLSKeyFile) != ""
+	if !useTLS {
+		// Plaintext HTTP listener (typically behind an edge TLS proxy): accept
+		// h2c prior-knowledge streams so gRPC still reaches the multiplexer.
+		publicHandler = h2c.NewHandler(multiplexed, &http2.Server{})
+	}
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.HTTP.Port,
-		Handler:           router,
+		Handler:           publicHandler,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		// No ReadTimeout/WriteTimeout: the public port also carries long-lived
+		// bidirectional daemon gRPC streams.
+		IdleTimeout: 60 * time.Second,
 	}
 	go func() {
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatal().Err(err).Msg("cloud server")
+		var serveErr error
+		if useTLS {
+			serveErr = httpServer.ListenAndServeTLS(cfg.HTTP.TLSCertFile, cfg.HTTP.TLSKeyFile)
+		} else {
+			serveErr = httpServer.ListenAndServe()
+		}
+		if serveErr != nil && serveErr != http.ErrServerClosed {
+			log.Fatal().Err(serveErr).Msg("cloud server")
 		}
 	}()
+
+	// Join the Blade discovery fleet so Persona can resolve the internal gRPC
+	// endpoint by service name.
+	var discoveryConn *grpc.ClientConn
+	var discoveryReg *discovery.Registration
+	if cfg.Discovery.Register && strings.TrimSpace(cfg.Discovery.Target) != "" {
+		conn, dialErr := discovery.Dial(cfg.Discovery.Target, cfg.ClientFiles())
+		if dialErr != nil {
+			log.Warn().Err(dialErr).Msg("blade discovery unavailable; cloud registration disabled")
+		} else {
+			discoveryConn = conn
+			serviceName := strings.TrimSpace(cfg.Discovery.RegisterService)
+			if serviceName == "" {
+				serviceName = "maidcafe"
+			}
+			opts := discovery.Options{
+				Service:      serviceName,
+				InstanceID:   strings.TrimSpace(cfg.Discovery.RegisterInstanceID),
+				HttpEndpoint: strings.TrimSpace(cfg.Discovery.RegisterHTTPEndpoint),
+				GrpcEndpoint: strings.TrimSpace(cfg.Discovery.RegisterGRPCEndpoint),
+				LeaseSeconds: cfg.Discovery.RegisterLeaseSeconds,
+				Weight:       cfg.Discovery.RegisterWeight,
+			}
+			if opts.InstanceID == "" {
+				opts.InstanceID = uuid.NewString()
+			}
+			if opts.HttpEndpoint == "" {
+				scheme := "http"
+				if useTLS {
+					scheme = "https"
+				}
+				opts.HttpEndpoint = scheme + "://" + serviceName + ":" + cfg.HTTP.Port
+			}
+			if opts.GrpcEndpoint == "" && strings.TrimSpace(cfg.GRPCServer.InternalListen) != "" {
+				_, port, splitErr := net.SplitHostPort(cfg.GRPCServer.InternalListen)
+				if splitErr == nil {
+					opts.GrpcEndpoint = serviceName + ":" + port
+				}
+			}
+			if validateErr := discovery.Validate(opts); validateErr != nil {
+				log.Warn().Err(validateErr).Msg("blade discovery registration disabled")
+			} else {
+				discoveryReg = discovery.New(gen.NewDyServiceDiscoveryServiceClient(conn), opts, slog.Default())
+				go discoveryReg.Run(ctx)
+				log.Info().Str("service", opts.Service).Str("instance_id", opts.InstanceID).Msg("blade discovery registration started")
+			}
+		}
+	}
+
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if discoveryReg != nil {
+		discoveryReg.Deregister(shutdownCtx)
+	}
+	if discoveryConn != nil {
+		_ = discoveryConn.Close()
+	}
 	_ = httpServer.Shutdown(shutdownCtx)
+	publicGRPC.GracefulStop()
+	if internalGRPC != nil {
+		internalGRPC.GracefulStop()
+	}
 }

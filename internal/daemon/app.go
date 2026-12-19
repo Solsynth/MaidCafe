@@ -56,6 +56,11 @@ type App struct {
 	// agentMgr runs provider-neutral structured/RPC/tmux sessions with
 	// persisted history and normalized event streams.
 	agentMgr *agent.Manager
+	// agentRelay connects to the cloud's agent-operation relay (gRPC stream
+	// with HTTPS polling fallback).
+	agentRelay *agentRelay
+	agentOpsMu sync.Mutex
+	agentOps   map[string]context.CancelFunc
 	// priv runs the root-capable helper for writes inside a privileged file
 	// root. Nil when this host has no way to elevate (no sudo and not root);
 	// a privileged write then reports that instead of failing on permissions.
@@ -163,6 +168,8 @@ func NewApp(cfg config.DaemonConfig, logger *slog.Logger) (*App, error) {
 	app.agent = newAgentManager(func() config.AgentConfig {
 		return app.rt.Load().agent
 	}, logger)
+	app.agentOps = make(map[string]context.CancelFunc)
+	app.agentRelay = newAgentRelay(app)
 	// The update checker resolves containers through the app's own container
 	// snapshot, so it is wired after construction.
 	app.updateCheck = newUpdateChecker(app.containersForRead, newRegistryClient())
@@ -790,6 +797,9 @@ func (a *App) Run(ctx context.Context) error {
 	if a.terminalRelay != nil {
 		go a.terminalRelay.Run(ctx)
 	}
+	if a.agentRelay != nil {
+		go a.agentRelay.Run(ctx)
+	}
 	if strings.EqualFold(strings.TrimSpace(a.cfg.Transport), "stdio") {
 		return a.runStdio(ctx)
 	}
@@ -870,6 +880,11 @@ func (a *App) Shutdown(ctx context.Context) error {
 	if a.agentMgr != nil {
 		a.agentMgr.Close()
 	}
+	a.agentOpsMu.Lock()
+	for _, cancel := range a.agentOps {
+		cancel()
+	}
+	a.agentOpsMu.Unlock()
 	// A task is work the daemon owns, not the client that asked for it: a pull
 	// left running past the daemon would write to a store nothing is tracking
 	// any more, and whoever started it lost sight of it with the daemon.

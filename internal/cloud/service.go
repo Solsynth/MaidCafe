@@ -392,10 +392,13 @@ type Service struct {
 	// too, so multi-replica deploys must sticky-route by daemon id.
 	terminalMu   sync.Mutex
 	terminalWait map[string]*terminalWaiter
+
+	// relayHub pushes queued agent operations to connected daemon streams.
+	relayHub *AgentRelayHub
 }
 
 func NewService(db *database.DB, publisher PushPublisher, workspaces WorkspaceClient) *Service {
-	return &Service{
+	svc := &Service{
 		db:           db,
 		publisher:    publisher,
 		workspaces:   workspaces,
@@ -403,6 +406,8 @@ func NewService(db *database.DB, publisher PushPublisher, workspaces WorkspaceCl
 		pollHit:      make(map[string]time.Time),
 		terminalWait: make(map[string]*terminalWaiter),
 	}
+	svc.relayHub = newAgentRelayHub(svc)
+	return svc
 }
 
 func (s *Service) SetAccountClient(accounts AccountClient) {

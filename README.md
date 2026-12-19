@@ -15,6 +15,17 @@ implemented.
 
 ## Current feature set
 
+
+### Workstation agent relay (Persona)
+
+- MaidCafe cloud exposes two gRPC servers:
+  - **Internal mTLS server** (`grpcServer.internalListen`) serving `maidcafe.v1.WorkstationService` for fleet services such as Persona.
+  - **Public daemon server** served on the existing public HTTP listener/port over HTTP/2 (`h2c` or TLS ALPN), serving `maidcafe.v1.DaemonRelay.Connect` authenticated with daemon id + cloud secret metadata.
+- The cloud joins Blade service discovery (`discovery.register = true`) so Persona can resolve it by service name.
+- Operations (`once`, `spawn`, `send`, `events`, `list`, `close`) are persisted in `agent_operations` and relayed to the selected daemon over the preferred gRPC stream. Existing HTTPS polling routes (`/api/daemons/:id/agent-operations/pending` and `.../:operation_id/result`) remain available for older daemons and fallback.
+- Daemon `cloudTransport = "auto" | "grpc" | "http"` selects the transport; `auto` prefers gRPC and falls back to HTTPS.
+- Daemon `[daemon.agent]` supports persistent tmux sessions and one-shot non-interactive harness runs (`opencode run`, `codex exec`, `claude -p`).
+
 ### Cloud control plane
 
 - Gin HTTP server with recovery middleware and request validation.

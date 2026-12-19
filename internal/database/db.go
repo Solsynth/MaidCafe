@@ -49,7 +49,7 @@ func (db *DB) AutoMigrate() error {
 	if db == nil || db.DB == nil {
 		return fmt.Errorf("database is nil")
 	}
-	return db.DB.AutoMigrate(&Daemon{}, &DaemonMetric{}, &DaemonAction{}, &DaemonLog{}, &DaemonContainer{}, &Notification{}, &NotificationPreference{}, &WebhookRequest{}, &Credential{}, &TerminalSession{})
+	return db.DB.AutoMigrate(&Daemon{}, &DaemonMetric{}, &DaemonAction{}, &DaemonLog{}, &DaemonContainer{}, &Notification{}, &NotificationPreference{}, &WebhookRequest{}, &Credential{}, &TerminalSession{}, &AgentOperation{})
 }
 func (db *DB) Close() error {
 	if db == nil || db.sqlDB == nil {

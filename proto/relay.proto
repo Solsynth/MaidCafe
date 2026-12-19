@@ -1,0 +1,142 @@
+syntax = "proto3";
+
+package maidcafe.v1;
+
+option go_package = "src.solsynth.dev/solsynth/maidcafe/internal/relaypb;relaypb";
+
+// DaemonRelay is the public daemon-facing stream served on the public HTTP
+// listener/port alongside the legacy HTTPS endpoints. Daemons authenticate
+// with their daemon id and cloud secret in gRPC metadata.
+service DaemonRelay {
+  rpc Connect(stream DaemonMessage) returns (stream CloudMessage);
+}
+
+message DaemonMessage {
+  int32 protocol_version = 1;
+  oneof message {
+    DaemonHello hello = 2;
+    DaemonHeartbeat heartbeat = 3;
+    OperationAck ack = 4;
+    OperationResult result = 5;
+  }
+}
+
+message CloudMessage {
+  oneof message {
+    DaemonHelloAck hello_ack = 1;
+    OperationRequest operation = 2;
+    OperationCancel cancel = 3;
+    CloudPing ping = 4;
+  }
+}
+
+message DaemonHello {
+  string daemon_id = 1;
+  repeated string capabilities = 2;
+  repeated string active_operation_ids = 3;
+  string version = 4;
+}
+
+message DaemonHelloAck {
+  string daemon_id = 1;
+  int32 heartbeat_interval_seconds = 2;
+}
+
+message DaemonHeartbeat {
+  int64 unix_ms = 1;
+}
+
+message OperationAck {
+  string operation_id = 1;
+  bool ok = 2;
+  string error = 3;
+}
+
+message OperationResult {
+  string operation_id = 1;
+  string status = 2;
+  string result_json = 3;
+  string error = 4;
+}
+
+message OperationRequest {
+  string operation_id = 1;
+  string kind = 2;
+  string payload_json = 3;
+  int32 timeout_seconds = 4;
+  int64 deadline_unix_ms = 5;
+}
+
+message OperationCancel {
+  string operation_id = 1;
+}
+
+message CloudPing {
+  int64 unix_ms = 1;
+}
+
+// WorkstationService is the internal service-to-service API served on the
+// mTLS gRPC listener. Persona uses it to enqueue workstation operations; the
+// cloud owns authorization and relays them to the selected daemon.
+service WorkstationService {
+  rpc EnqueueOperation(EnqueueOperationRequest) returns (AgentOperation);
+  rpc GetOperation(GetOperationRequest) returns (AgentOperation);
+  rpc WaitOperation(WaitOperationRequest) returns (AgentOperation);
+  rpc CancelOperation(CancelOperationRequest) returns (AgentOperation);
+  rpc ListDaemons(ListDaemonsRequest) returns (ListDaemonsResponse);
+}
+
+message EnqueueOperationRequest {
+  string account_id = 1;
+  string workspace_id = 2;
+  string daemon_id = 3;
+  string kind = 4;
+  string payload_json = 5;
+  int32 timeout_seconds = 6;
+}
+
+message GetOperationRequest {
+  string account_id = 1;
+  string operation_id = 2;
+}
+
+message WaitOperationRequest {
+  string account_id = 1;
+  string operation_id = 2;
+  int32 wait_seconds = 3;
+}
+
+message CancelOperationRequest {
+  string account_id = 1;
+  string operation_id = 2;
+}
+
+message AgentOperation {
+  string id = 1;
+  string daemon_id = 2;
+  string workspace_id = 3;
+  string kind = 4;
+  string status = 5;
+  string payload_json = 6;
+  string result_json = 7;
+  string error = 8;
+  int64 created_at_unix_ms = 9;
+  int64 updated_at_unix_ms = 10;
+}
+
+message ListDaemonsRequest {
+  string account_id = 1;
+  string workspace_id = 2;
+}
+
+message DaemonInfo {
+  string id = 1;
+  string name = 2;
+  string workspace_id = 3;
+  bool enabled = 4;
+  bool connected = 5;
+}
+
+message ListDaemonsResponse {
+  repeated DaemonInfo daemons = 1;
+}

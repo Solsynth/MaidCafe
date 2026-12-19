@@ -78,6 +78,8 @@ func RegisterRoutes(r *gin.Engine, svc *cloud.Service, userAuth gin.HandlerFunc,
 	daemon.GET("/webhook-requests/pending", listPendingWebhooks(svc))
 	daemon.POST("/webhook-requests/:request_id/result", completeWebhook(svc))
 	daemon.GET("/terminal/requests/pending", listPendingTerminalSessions(svc))
+	daemon.GET("/agent-operations/pending", listPendingAgentOperations(svc))
+	daemon.POST("/agent-operations/:operation_id/result", completeAgentOperation(svc))
 	daemon.GET("/terminal/agent", agentTerminal(svc, terminalReg))
 	daemon.GET("/quota", daemonQuota(svc))
 }
@@ -511,6 +513,52 @@ func rotateSecret(s *cloud.Service) gin.HandlerFunc {
 func disableDaemon(s *cloud.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if err := s.DisableDaemon(c, accountID(c), c.Param("id")); err != nil {
+			serviceStatus(c, err)
+			return
+		}
+		c.Status(http.StatusNoContent)
+	}
+}
+func listPendingAgentOperations(s *cloud.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		secret, ok := daemonSecret(c)
+		if !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		limit := 8
+		if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed < 1 || parsed > 8 {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid limit"})
+				return
+			}
+			limit = parsed
+		}
+		out, err := s.ListPendingAgentOperations(c, c.Param("id"), secret, limit)
+		if err != nil {
+			serviceStatus(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"operations": out})
+	}
+}
+func completeAgentOperation(s *cloud.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		secret, ok := daemonSecret(c)
+		if !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		var in struct {
+			Status     string `json:"status"`
+			ResultJSON string `json:"result_json"`
+			Error      string `json:"error"`
+		}
+		if !parseJSON(c, &in) {
+			return
+		}
+		if err := s.CompleteAgentOperationWithSecret(c, c.Param("id"), secret, c.Param("operation_id"), in.Status, in.ResultJSON, in.Error); err != nil {
 			serviceStatus(c, err)
 			return
 		}
