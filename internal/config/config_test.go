@@ -1550,3 +1550,74 @@ metricsSecret = "metrics-secret"
 		t.Fatal("expected oversized maxSessions to be rejected")
 	}
 }
+
+func TestDaemonModulesConfigParsesAndValidates(t *testing.T) {
+	path := writeConfig(t, `
+[daemon]
+id = "host-1"
+metricsSecret = "metrics-secret"
+[daemon.modules]
+enabled = ["Agent", "metrics", "terminal"]
+disabled = ["stream"]
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Daemon.ModuleEnabled(ModuleAgent) || !cfg.Daemon.ModuleEnabled(ModuleMetrics) ||
+		!cfg.Daemon.ModuleEnabled(ModuleTerminal) {
+		t.Fatalf("expected selected modules to be allowed: %+v", cfg.Daemon.Modules)
+	}
+	if cfg.Daemon.ModuleEnabled(ModuleStream) || cfg.Daemon.ModuleEnabled(ModuleContainers) {
+		t.Fatalf("unexpected unselected module allowed: %+v", cfg.Daemon.Modules)
+	}
+	if err := cfg.ValidateDaemon(); err != nil {
+		t.Fatalf("valid module selection rejected: %v", err)
+	}
+
+	defaults := DaemonConfig{}
+	for _, name := range DaemonModuleNames {
+		if !defaults.ModuleEnabled(name) {
+			t.Fatalf("default selection disabled %q", name)
+		}
+	}
+
+	bad := []struct {
+		name     string
+		modules  ModulesConfig
+		contains string
+	}{
+		{"unknown", ModulesConfig{Enabled: []string{"bogus"}}, "not a known module"},
+		{"duplicate", ModulesConfig{Enabled: []string{"metrics", "metrics"}}, "duplicated"},
+		{"both", ModulesConfig{Enabled: []string{"metrics"}, Disabled: []string{"Metrics"}}, "both enabled and disabled"},
+		{"logs requires containers", ModulesConfig{Enabled: []string{"logs"}}, "logs requires containers"},
+		{"updates requires containers", ModulesConfig{Enabled: []string{"updates"}}, "updates requires containers"},
+		{"compose requires containers", ModulesConfig{Enabled: []string{"compose"}}, "compose requires containers"},
+		{"alarms requires metrics", ModulesConfig{Enabled: []string{"alarms", "notifications"}}, "alarms requires metrics"},
+		{"alarms requires notifications", ModulesConfig{Enabled: []string{"alarms", "metrics"}}, "alarms requires notifications"},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &Config{Daemon: DaemonConfig{
+				ID:                "host-1",
+				Transport:         "stdio",
+				MetricsInterval:   time.Minute,
+				StreamInterval:    time.Second,
+				Runtimes:          []string{"java"},
+				ProcessesLimit:    50,
+				RequestTimeout:    time.Second,
+				ScriptTimeout:     time.Second,
+				MaxBodyBytes:      1024,
+				MaxConcurrentRuns: 1,
+				Modules:           tc.modules,
+			}}
+			err := d.ValidateDaemon()
+			if err == nil || !strings.Contains(err.Error(), tc.contains) {
+				t.Fatalf("ValidateDaemon error = %v, want %q", err, tc.contains)
+			}
+		})
+	}
+	if !(ModulesConfig{Enabled: []string{"autoUpdate"}}).Allows(ModuleSelfUpdate) {
+		t.Fatal("autoUpdate alias not recognized")
+	}
+}

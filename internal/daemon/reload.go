@@ -140,22 +140,37 @@ func (a *App) Reload() error {
 // serialization (either this method via Reload, or a PATCH that already
 // wrote the file).
 func (a *App) applyReload(cfg config.DaemonConfig) {
-	a.executor.SetHooks(cfg.Webhooks, cfg.Actions)
+	if a.hasModule(config.ModuleWebhooks) {
+		a.executor.SetHooks(cfg.Webhooks, cfg.Actions)
+	}
 	a.executor.SetScriptTimeout(cfg.ScriptTimeout)
 	a.executor.SetMaxBodyBytes(cfg.MaxBodyBytes)
 	a.executor.SetMaxConcurrentRuns(cfg.MaxConcurrentRuns)
-	a.ops.SetScriptTimeout(cfg.ScriptTimeout)
-	// The privileged-helper policy is reloadable, so an operator can route
-	// systemd actions through the helper, or stop doing so, without a restart.
-	if a.priv != nil {
-		a.ops.SetPrivilegedPolicy(cfg.Priv, a.priv)
+	if a.ops != nil {
+		a.ops.SetScriptTimeout(cfg.ScriptTimeout)
+		// The privileged-helper policy is reloadable, so an operator can route
+		// systemd actions through the helper, or stop doing so, without a restart.
+		if a.priv != nil {
+			a.ops.SetPrivilegedPolicy(cfg.Priv, a.priv)
+		}
 	}
-	a.runtimes.SetRuntimes(cfg.Runtimes)
-	a.runtimes.SetLimit(cfg.ProcessesLimit)
-	a.watched.Reseed(cfg.WatchedProcesses)
-	a.jobs.SetJobs(cfg.Jobs)
+	if a.runtimes != nil {
+		a.runtimes.SetRuntimes(cfg.Runtimes)
+		a.runtimes.SetLimit(cfg.ProcessesLimit)
+	}
+	if a.watched != nil {
+		a.watched.Reseed(cfg.WatchedProcesses)
+	}
+	if a.jobs != nil {
+		a.jobs.SetJobs(cfg.Jobs)
+	}
 	if a.logAlerts != nil {
 		a.logAlerts.SetAlerts(cfg.LogAlerts)
+	}
+	if a.cfg.Modules.Explicit() || cfg.Modules.Explicit() {
+		if !sameModuleSelection(a.cfg.Modules, cfg.Modules) {
+			a.logger.Warn("daemon module selection changed; restart required to apply")
+		}
 	}
 	// A configured cloud publisher is reloaded in place; the constructor is
 	// only needed to bring one up when cloud configuration appeared on a host
@@ -179,6 +194,15 @@ func (a *App) applyReload(cfg config.DaemonConfig) {
 		"actions", len(cfg.Actions), "alarms", len(cfg.Alarms), "jobs", len(cfg.Jobs),
 		"runtimes", len(cfg.Runtimes), "cloud_url", cfg.CloudURL,
 	)
+}
+
+func sameModuleSelection(a, b config.ModulesConfig) bool {
+	for _, name := range config.DaemonModuleNames {
+		if a.Allows(name) != b.Allows(name) {
+			return false
+		}
+	}
+	return true
 }
 
 // effectiveVersion returns the applied self-update version when the running

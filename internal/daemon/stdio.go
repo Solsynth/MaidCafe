@@ -76,9 +76,13 @@ func (a *App) runStdio(ctx context.Context) error {
 	}
 
 	results := make(chan stdioActionResult)
-	ticker := time.NewTicker(a.cfg.MetricsInterval)
-	defer ticker.Stop()
-	a.metrics.Record()
+	var metricsC <-chan time.Time
+	if a.metrics != nil {
+		ticker := time.NewTicker(a.cfg.MetricsInterval)
+		defer ticker.Stop()
+		metricsC = ticker.C
+		a.metrics.Record()
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -104,6 +108,12 @@ func (a *App) runStdio(ctx context.Context) error {
 			// SSH credentials. The daemon's own [daemon.files] policy still
 			// applies, so the pipe cannot reach outside the configured roots.
 			if isFileActionSlug(action) {
+				if !a.hasModule(config.ModuleFiles) {
+					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: "files module disabled"}); err != nil {
+						return err
+					}
+					continue
+				}
 				body, err := stdioBody(request.Body)
 				if err != nil {
 					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: err.Error()}); err != nil {
@@ -122,6 +132,12 @@ func (a *App) runStdio(ctx context.Context) error {
 			// the body; the transport is the SSH pipe, so no signature is
 			// needed, mirroring configured actions.
 			if isNativeOpSlug(action) {
+				if !a.hasModule(config.ModuleOperations) || a.ops == nil {
+					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: "operations module disabled"}); err != nil {
+						return err
+					}
+					continue
+				}
 				body, err := stdioBody(request.Body)
 				if err != nil {
 					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: err.Error()}); err != nil {
@@ -152,10 +168,22 @@ func (a *App) runStdio(ctx context.Context) error {
 					return err
 				}
 			case "metrics":
+				if !a.hasModule(config.ModuleMetrics) || a.metrics == nil {
+					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: "metrics module disabled"}); err != nil {
+						return err
+					}
+					continue
+				}
 				if err := write(stdioResponse{Type: "response", ID: request.ID, OK: true, Result: a.metrics.Collect()}); err != nil {
 					return err
 				}
 			case "runtimes":
+				if !a.hasModule(config.ModuleRuntimes) || a.runtimes == nil {
+					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: "runtimes module disabled"}); err != nil {
+						return err
+					}
+					continue
+				}
 				data, err := a.runtimes.collect(ctx)
 				if err != nil {
 					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: err.Error()}); err != nil {
@@ -167,10 +195,22 @@ func (a *App) runStdio(ctx context.Context) error {
 					return err
 				}
 			case "watched-processes":
+				if !a.hasModule(config.ModuleRuntimes) || a.watched == nil {
+					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: "runtimes module disabled"}); err != nil {
+						return err
+					}
+					continue
+				}
 				if err := write(stdioResponse{Type: "response", ID: request.ID, OK: true, Result: map[string]any{"processes": a.watched.List()}}); err != nil {
 					return err
 				}
 			case "watched-process-add", "watched-process-remove":
+				if !a.hasModule(config.ModuleRuntimes) || a.watched == nil {
+					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: "runtimes module disabled"}); err != nil {
+						return err
+					}
+					continue
+				}
 				body, err := stdioBody(request.Body)
 				if err != nil {
 					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: err.Error()}); err != nil {
@@ -210,6 +250,12 @@ func (a *App) runStdio(ctx context.Context) error {
 					return err
 				}
 			case "process-history":
+				if !a.hasModule(config.ModuleRuntimes) || a.runtimes == nil {
+					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: "runtimes module disabled"}); err != nil {
+						return err
+					}
+					continue
+				}
 				body, err := stdioBody(request.Body)
 				if err != nil {
 					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: err.Error()}); err != nil {
@@ -262,6 +308,12 @@ func (a *App) runStdio(ctx context.Context) error {
 					return err
 				}
 			case "action", "invoke":
+				if !a.hasModule(config.ModuleWebhooks) {
+					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: "webhooks module disabled"}); err != nil {
+						return err
+					}
+					continue
+				}
 				body, err := stdioBody(request.Body)
 				if err != nil {
 					if err := write(stdioResponse{Type: "response", ID: request.ID, OK: false, Error: err.Error()}); err != nil {
@@ -299,11 +351,18 @@ func (a *App) runStdio(ctx context.Context) error {
 			if err := write(stdioResponse{Type: "response", ID: result.request.ID, OK: result.result.OK, Result: result.result}); err != nil {
 				return err
 			}
-		case <-ticker.C:
+		case <-metricsC:
 			metrics := a.metrics.Record()
 			if pub := a.publish(); pub != nil {
 				pub.PublishMetrics(context.Background(), metrics)
-				pub.PublishActions(context.Background(), append(nativeOpReport(), a.rt.Load().actions...))
+				var report []config.WebhookConfig
+				if a.hasModule(config.ModuleOperations) {
+					report = append(report, nativeOpReport()...)
+				}
+				if a.hasModule(config.ModuleWebhooks) {
+					report = append(report, a.rt.Load().actions...)
+				}
+				pub.PublishActions(context.Background(), report)
 			}
 			if err := write(stdioEvent{Type: "event", Event: "metrics", Data: metrics}); err != nil {
 				return err

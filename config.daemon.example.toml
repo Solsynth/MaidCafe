@@ -121,6 +121,17 @@ interval = "6h"
 # binaryPath = "/var/lib/maidcafe/bin/maidcafe-daemon"
 # stateFile = "/var/lib/maidcafe/self-update.json"
 
+# Feature modules: the daemon mounts only selected modules and starts only
+# their collectors/background loops. Empty enabled selects every module (legacy
+# behavior); an explicit enabled list is an allowlist, then disabled removes
+# entries. Valid names: config, metrics, stream, containers, images, processes,
+# systemd, runtimes, database, logs, updates, webhooks, audit, jobs, alarms,
+# operations, compose, notifications, terminal, files, agent, selfUpdate.
+# Module selection is fixed at startup; changing it requires a restart.
+[daemon.modules]
+enabled = []
+disabled = []
+
 [[daemon.webhooks]]
 name = "backup"
 secret = "replace-with-local-webhook-secret"

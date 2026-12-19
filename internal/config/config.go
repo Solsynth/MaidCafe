@@ -347,6 +347,10 @@ type DaemonConfig struct {
 	// default: enabling it lets the daemon replace its own executable with a
 	// newer published build and re-exec itself. Requires the http transport.
 	AutoUpdate AutoUpdateConfig `mapstructure:"autoUpdate"`
+	// Modules selects which daemon feature modules are compiled into the
+	// running surface. Empty selects all modules (subject to each module's own
+	// enabled switch); an explicit enabled list turns on only those modules.
+	Modules ModulesConfig `mapstructure:"modules"`
 }
 
 // AutoUpdateConfig is the daemon self-update policy.
@@ -1209,6 +1213,8 @@ func Load(configPath string) (*Config, error) {
 	viper.SetDefault("daemon.autoUpdate.profile", AutoUpdateDefaultProfile)
 	viper.SetDefault("daemon.autoUpdate.binaryPath", "")
 	viper.SetDefault("daemon.autoUpdate.stateFile", "")
+	viper.SetDefault("daemon.modules.enabled", []string{})
+	viper.SetDefault("daemon.modules.disabled", []string{})
 	viper.SetDefault("daemon.cloudUrl", "https://mk.solsynth.dev")
 	viper.SetDefault("daemon.cloudSecret", "")
 	viper.SetDefault("daemon.cloudTransport", "auto")
@@ -1742,6 +1748,9 @@ func NormalizeLogUploadLevel(raw string) (string, bool) {
 func (c *Config) ValidateDaemon() error {
 	if strings.TrimSpace(c.Daemon.ID) == "" {
 		return fmt.Errorf("daemon.id is required in daemon mode")
+	}
+	if err := validateModules(c.Daemon.Modules); err != nil {
+		return err
 	}
 	transport := strings.ToLower(strings.TrimSpace(c.Daemon.Transport))
 	if transport == "" {

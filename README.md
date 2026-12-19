@@ -1295,6 +1295,64 @@ notification pipeline. Alerts are local and regex-based; the raw line is
 included as the bounded notification body, with alert/container/timestamp
 metadata. Cooldowns are tracked independently per alert and container.
 
+### Feature modules
+
+The daemon is assembled from independently gated feature modules. This is
+the outer switch around every subsystem: a module excluded by
+`[daemon.modules]` mounts no HTTP routes, starts no collectors or background
+loops and publishes no events. Existing per-feature switches (for example
+`daemon.terminal.enabled`, `daemon.files.enabled`, `daemon.agent.enabled`,
+`daemon.autoUpdate.enabled`) remain the inner policy switch and still hot-reload
+inside a selected module.
+
+With no `[daemon.modules]` section every module is selected, preserving the
+previous behavior. An explicit `enabled` list is an allowlist: only those
+modules run; `disabled` removes modules after the allowlist is applied. Names
+are case-insensitive and aliases such as `autoUpdate` resolve to `selfUpdate`.
+Module selection is fixed at startup; changing it takes a daemon restart.
+
+| Module | Surface |
+| --- | --- |
+| `config` | `/api/v1/config` and config-file hot reload watcher |
+| `metrics` | host metrics collection, `/api/v1/metrics`, `/api/v1/health`, `/api/v1/metrics/history`, cloud metric publishing |
+| `stream` | `/api/v1/stream` SSE hub and stream collectors for enabled modules |
+| `containers` | container snapshot/inspect/stats and status upload |
+| `images` | `/api/v1/images` and image collector |
+| `processes` | `/api/v1/processes` and process collector |
+| `systemd` | `/api/v1/systemd` and systemd collector |
+| `runtimes` | `/api/v1/runtimes`, watched processes, process history and runtimes collector |
+| `database` | `/api/v1/database-metrics` and database collector |
+| `logs` | container log capture/alerts/upload and container log endpoint (`containers` required) |
+| `updates` | container update checker and update endpoints (`containers` required) |
+| `webhooks` | configured webhook/action table, `/api/v1/actions/:name`, `/api/v1/webhooks/:name` |
+| `audit` | `/api/v1/audit` and durable audit logger |
+| `jobs` | scheduled jobs runner |
+| `alarms` | alarm evaluator (`metrics` and `notifications` required) |
+| `operations` | native container/systemd/package/firewall/process/compose operations and `/api/v1/tasks` |
+| `compose` | managed compose stack registry and `/api/v1/compose/stacks` (`containers` required) |
+| `notifications` | `/api/v1/notifications`, test notification, and cloud completion notifications |
+| `terminal` | WebSocket terminal endpoints and direct/relayed terminal session manager |
+| `files` | `/api/v1/files/...` file API |
+| `agent` | coding-agent module endpoints, manager and agent relay |
+| `selfUpdate` | background self-update and `/api/v1/self-update` |
+
+Examples:
+
+```toml
+# Metrics only, plus the event stream.
+[daemon.modules]
+enabled = ["metrics", "stream"]
+
+# Run the normal module set except the shell terminal.
+# [daemon.modules]
+# disabled = ["terminal"]
+```
+
+The Go module catalog lives in `internal/config/modules.go`; route mounting is
+centralized in `internal/daemon/routes.go`, and `NewApp` constructs only the
+components of selected modules. Disabled modules leave their storage paths and
+helper files untouched.
+
 ### Hot reload and the config API
 
 Three triggers re-read the configuration: file changes (the config file and

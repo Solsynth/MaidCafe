@@ -24,6 +24,7 @@ type jobRunner struct {
 	executor  *WebhookExecutor
 	ops       *nativeOpRunner
 	publisher *atomic.Pointer[CloudPublisher]
+	notify    bool
 	logger    *slog.Logger
 
 	mu   sync.Mutex
@@ -46,6 +47,7 @@ func newJobRunner(executor *WebhookExecutor, ops *nativeOpRunner, publisher *ato
 		executor:  executor,
 		ops:       ops,
 		publisher: publisher,
+		notify:    true,
 		logger:    logger,
 		jobs:      map[string]*jobState{},
 		wake:      make(chan struct{}, 1),
@@ -135,19 +137,23 @@ func (r *jobRunner) runJob(ctx context.Context, state *jobState) {
 	var ok bool
 	var stderr string
 	if isNativeOpSlug(state.cfg.Action) {
-		var params opParams
-		if len(body) > 0 {
-			var values map[string]any
-			if json.Unmarshal(body, &values) == nil {
-				params = nativeParamsFromValues(state.cfg.Action, values)
-			}
-		}
-		response, _, requestErr := r.ops.dispatch(jobCtx, state.cfg.Action, params, "job", invokedBy)
-		if requestErr != nil {
-			stderr = requestErr.message
+		if r.ops == nil {
+			stderr = "native operations module is disabled"
 		} else {
-			ok = response.OK
-			stderr = response.Stderr
+			var params opParams
+			if len(body) > 0 {
+				var values map[string]any
+				if json.Unmarshal(body, &values) == nil {
+					params = nativeParamsFromValues(state.cfg.Action, values)
+				}
+			}
+			response, _, requestErr := r.ops.dispatch(jobCtx, state.cfg.Action, params, "job", invokedBy)
+			if requestErr != nil {
+				stderr = requestErr.message
+			} else {
+				ok = response.OK
+				stderr = response.Stderr
+			}
 		}
 	} else {
 		response, requestErr := r.executor.RunAction(jobCtx, state.cfg.Action, body, "job", invokedBy)
@@ -163,7 +169,7 @@ func (r *jobRunner) runJob(ctx context.Context, state *jobState) {
 	state.running = false
 	r.mu.Unlock()
 
-	if !ok && state.cfg.NotifyOnFailure {
+	if !ok && state.cfg.NotifyOnFailure && r.notify {
 		if p := r.publisher.Load(); p != nil {
 			message := strings.TrimSpace(stderr)
 			if len(message) > 4096 {

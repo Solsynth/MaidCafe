@@ -245,6 +245,9 @@ type redactedConfigView struct {
 	AutoUpdateProfile    string   `json:"auto_update_profile"`
 	AutoUpdateBinary     string   `json:"auto_update_binary_path"`
 	AutoUpdateStateFile  string   `json:"auto_update_state_file"`
+	ModulesEnabled       []string `json:"modules_enabled"`
+	ModulesDisabled      []string `json:"modules_disabled"`
+	ModulesActive        []string `json:"modules_active"`
 }
 
 func newRedactedConfigView(cfg config.DaemonConfig) redactedConfigView {
@@ -289,6 +292,9 @@ func newRedactedConfigView(cfg config.DaemonConfig) redactedConfigView {
 		AutoUpdateProfile:    cfg.AutoUpdate.Profile,
 		AutoUpdateBinary:     cfg.AutoUpdate.BinaryPath,
 		AutoUpdateStateFile:  cfg.AutoUpdate.StateFile,
+		ModulesEnabled:       cfg.Modules.Enabled,
+		ModulesDisabled:      cfg.Modules.Disabled,
+		ModulesActive:        cfg.Modules.ActiveModules(),
 	}
 }
 
