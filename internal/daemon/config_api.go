@@ -187,9 +187,11 @@ func (a *App) handleGetConfig(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": err.Error()})
 		return
 	}
+	viewCfg := cfg.Daemon
+	viewCfg.Version = a.effectiveVersion(viewCfg.Version)
 	c.JSON(http.StatusOK, gin.H{
 		"path":     a.configPath,
-		"config":   newRedactedConfigView(cfg.Daemon),
+		"config":   newRedactedConfigView(viewCfg),
 		"webhooks": redactedWebhooks(cfg.Daemon.Webhooks),
 		"actions":  cfg.Daemon.Actions,
 		"alarms":   cfg.Daemon.Alarms,
@@ -235,6 +237,14 @@ type redactedConfigView struct {
 	MaxConcurrentRuns    int      `json:"max_concurrent_runs"`
 	Runtimes             []string `json:"runtimes"`
 	WatchedProcesses     []string `json:"watched_processes"`
+	AutoUpdateEnabled    bool     `json:"auto_update_enabled"`
+	AutoUpdateChannel    string   `json:"auto_update_channel"`
+	AutoUpdateInterval   string   `json:"auto_update_interval"`
+	AutoUpdateAPI        string   `json:"auto_update_distribution_api"`
+	AutoUpdateProduct    string   `json:"auto_update_product_id"`
+	AutoUpdateProfile    string   `json:"auto_update_profile"`
+	AutoUpdateBinary     string   `json:"auto_update_binary_path"`
+	AutoUpdateStateFile  string   `json:"auto_update_state_file"`
 }
 
 func newRedactedConfigView(cfg config.DaemonConfig) redactedConfigView {
@@ -271,6 +281,14 @@ func newRedactedConfigView(cfg config.DaemonConfig) redactedConfigView {
 		MaxConcurrentRuns:    cfg.MaxConcurrentRuns,
 		Runtimes:             cfg.Runtimes,
 		WatchedProcesses:     cfg.WatchedProcesses,
+		AutoUpdateEnabled:    cfg.AutoUpdate.Enabled,
+		AutoUpdateChannel:    cfg.AutoUpdate.Channel,
+		AutoUpdateInterval:   cfg.AutoUpdate.Interval.String(),
+		AutoUpdateAPI:        cfg.AutoUpdate.DistributionAPI,
+		AutoUpdateProduct:    cfg.AutoUpdate.ProductID,
+		AutoUpdateProfile:    cfg.AutoUpdate.Profile,
+		AutoUpdateBinary:     cfg.AutoUpdate.BinaryPath,
+		AutoUpdateStateFile:  cfg.AutoUpdate.StateFile,
 	}
 }
 

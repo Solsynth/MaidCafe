@@ -75,6 +75,96 @@ command = "/bin/cat"
 	}
 }
 
+func TestAutoUpdateConfigDefaultsParsingAndChannel(t *testing.T) {
+	path := writeConfig(t, `
+[daemon]
+id = "host-1"
+metricsSecret = "metrics-secret"
+[daemon.autoUpdate]
+channel = ""
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	au := cfg.Daemon.AutoUpdate
+	if au.Enabled ||
+		au.Interval != AutoUpdateDefaultInterval ||
+		au.DistributionAPI != AutoUpdateDefaultDistributionAPI ||
+		au.ProductID != AutoUpdateDefaultProductID ||
+		au.Profile != AutoUpdateDefaultProfile ||
+		au.BinaryPath != "" ||
+		au.StateFile != "" {
+		t.Fatalf("unexpected autoUpdate defaults: %#v", au)
+	}
+	if got := au.ResolveChannel("3498b6"); got != "rolling" {
+		t.Fatalf("rolling derivation = %q", got)
+	}
+	if got := au.ResolveChannel("1.2.3"); got != "stable" {
+		t.Fatalf("stable derivation = %q", got)
+	}
+	explicit := AutoUpdateConfig{Channel: "Beta"}
+	if got := explicit.ResolveChannel("3498b6"); got != "beta" {
+		t.Fatalf("explicit channel = %q", got)
+	}
+	if err := cfg.ValidateDaemon(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAutoUpdateValidation(t *testing.T) {
+	base := DaemonConfig{
+		ID:                "host-1",
+		Transport:         "http",
+		Listen:            "127.0.0.1:8747",
+		MetricsSecret:     "metrics-secret",
+		MetricsInterval:   time.Minute,
+		StreamInterval:    time.Second,
+		Runtimes:          []string{"java"},
+		ProcessesLimit:    50,
+		RequestTimeout:    time.Second,
+		ScriptTimeout:     time.Second,
+		MaxBodyBytes:      1024,
+		MaxConcurrentRuns: 1,
+		AutoUpdate: AutoUpdateConfig{
+			Enabled:         true,
+			Channel:         "rolling",
+			Interval:        time.Hour,
+			DistributionAPI: AutoUpdateDefaultDistributionAPI,
+			ProductID:       AutoUpdateDefaultProductID,
+			Profile:         AutoUpdateDefaultProfile,
+		},
+	}
+	if err := (&Config{Daemon: base}).ValidateDaemon(); err != nil {
+		t.Fatalf("valid autoUpdate rejected: %v", err)
+	}
+	cases := []struct {
+		name   string
+		mutate func(*DaemonConfig)
+		want   string
+	}{
+		{"stdio transport", func(c *DaemonConfig) { c.Transport = "stdio" }, "http transport"},
+		{"zero interval", func(c *DaemonConfig) { c.AutoUpdate.Interval = 0 }, "must be positive"},
+		{"negative interval", func(c *DaemonConfig) { c.AutoUpdate.Interval = -time.Second }, "must not be negative"},
+		{"bad channel", func(c *DaemonConfig) { c.AutoUpdate.Channel = "bad channel" }, "channel"},
+		{"bad profile", func(c *DaemonConfig) { c.AutoUpdate.Profile = "Bad Profile" }, "profile"},
+		{"http remote distribution", func(c *DaemonConfig) { c.AutoUpdate.DistributionAPI = "http://example.com/api" }, "distributionApi"},
+		{"bad product", func(c *DaemonConfig) { c.AutoUpdate.ProductID = "a/b" }, "productId"},
+		{"relative binary", func(c *DaemonConfig) { c.AutoUpdate.BinaryPath = "bin/daemon" }, "binaryPath"},
+		{"unclean state", func(c *DaemonConfig) { c.AutoUpdate.StateFile = "/tmp/../state.json" }, "stateFile"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			tc.mutate(&cfg)
+			err := (&Config{Daemon: cfg}).ValidateDaemon()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ValidateDaemon error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestDaemonTerminalConfigParsesFromTOML(t *testing.T) {
 	path := writeConfig(t, `
 [daemon]

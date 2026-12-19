@@ -343,6 +343,93 @@ type DaemonConfig struct {
 	Alarms            []AlarmConfig    `mapstructure:"alarms"`
 	Jobs              []JobConfig      `mapstructure:"jobs"`
 	LogAlerts         []LogAlertConfig `mapstructure:"logAlerts"`
+	// AutoUpdate configures the daemon's background self-update. Off by
+	// default: enabling it lets the daemon replace its own executable with a
+	// newer published build and re-exec itself. Requires the http transport.
+	AutoUpdate AutoUpdateConfig `mapstructure:"autoUpdate"`
+}
+
+// AutoUpdateConfig is the daemon self-update policy.
+//
+// The daemon polls DistributionCenter's public update endpoint for its release
+// channel, downloads the platform artifact, verifies its SHA-256 and extracts
+// the `maidcafe-daemon` binary. A writable executable is replaced atomically
+// and the process re-execs itself. A root-owned executable is left alone:
+// the new binary is staged under BinaryPath and the installed path becomes a
+// tiny launcher that execs it, written through the privileged helper profile.
+type AutoUpdateConfig struct {
+	// Enabled turns on the background check-and-install loop.
+	Enabled bool `mapstructure:"enabled"`
+	// Channel selects the DistributionCenter release channel. Empty derives
+	// it from daemon.version: a six-character hex build id follows "rolling",
+	// everything else follows "stable".
+	Channel string `mapstructure:"channel"`
+	// Interval is the gap between update checks.
+	Interval time.Duration `mapstructure:"interval"`
+	// DistributionAPI is the DistributionCenter API base URL.
+	DistributionAPI string `mapstructure:"distributionApi"`
+	// ProductID is the MaidCafe product id in DistributionCenter.
+	ProductID string `mapstructure:"productId"`
+	// Profile is the maidkit-priv profile authorizing the launcher write into
+	// the installed executable's directory. Used only when the executable
+	// directory is not writable by the daemon account.
+	Profile string `mapstructure:"profile"`
+	// BinaryPath is where a root-owned install stages the updated binary.
+	// Empty derives <home>/bin/maidcafe-daemon.
+	BinaryPath string `mapstructure:"binaryPath"`
+	// StateFile records the applied version and binary digest so a restart
+	// reports the updated version even when config.toml is not writable.
+	// Empty derives self-update.json beside the metrics history directory.
+	StateFile string `mapstructure:"stateFile"`
+}
+
+const (
+	// AutoUpdateDefaultInterval is how often the daemon checks for a build.
+	AutoUpdateDefaultInterval = 6 * time.Hour
+	// AutoUpdateDefaultDistributionAPI is the public DistributionCenter API.
+	AutoUpdateDefaultDistributionAPI = "https://dx.solsynth.dev/api"
+	// AutoUpdateDefaultProductID is the published MaidCafe daemon product.
+	AutoUpdateDefaultProductID = "36221713-7909-4132-bfca-d800bd69fdc2"
+	// AutoUpdateDefaultProfile is the helper profile used to install the
+	// launcher over a root-owned executable.
+	AutoUpdateDefaultProfile = "maidcafe-self-update"
+)
+
+// rollingVersionPattern matches the six-character commit build id the rolling
+// CI channel publishes.
+var rollingVersionPattern = regexp.MustCompile(`^[0-9a-f]{6}$`)
+
+// channelNamePattern matches a DistributionCenter channel name.
+var channelNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
+// productIDPattern constrains a product id used as a URL path segment.
+var productIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
+// IsRollingVersion reports whether [version] is the six-character commit build
+// id published to the rolling channel.
+func IsRollingVersion(version string) bool {
+	return rollingVersionPattern.MatchString(strings.ToLower(strings.TrimSpace(version)))
+}
+
+// ResolveChannel returns the configured channel, or derives one from the
+// running version when no channel is configured.
+func (c AutoUpdateConfig) ResolveChannel(version string) string {
+	if channel := strings.ToLower(strings.TrimSpace(c.Channel)); channel != "" {
+		return channel
+	}
+	if IsRollingVersion(version) {
+		return "rolling"
+	}
+	return "stable"
+}
+
+// ResolvedProfile returns the helper profile name to use for a root-owned
+// install, applying the default when none is configured.
+func (c AutoUpdateConfig) ResolvedProfile() string {
+	if profile := strings.TrimSpace(c.Profile); profile != "" {
+		return profile
+	}
+	return AutoUpdateDefaultProfile
 }
 
 // TerminalConfig is the WebSocket terminal policy. The endpoint only exists in
@@ -1114,6 +1201,14 @@ func Load(configPath string) (*Config, error) {
 	viper.SetDefault("daemon.logsDir", "/var/lib/maidcafe/logs")
 	viper.SetDefault("daemon.logsInterval", 30*time.Second)
 	viper.SetDefault("daemon.updateCheckInterval", 6*time.Hour)
+	viper.SetDefault("daemon.autoUpdate.enabled", false)
+	viper.SetDefault("daemon.autoUpdate.channel", "")
+	viper.SetDefault("daemon.autoUpdate.interval", AutoUpdateDefaultInterval)
+	viper.SetDefault("daemon.autoUpdate.distributionApi", AutoUpdateDefaultDistributionAPI)
+	viper.SetDefault("daemon.autoUpdate.productId", AutoUpdateDefaultProductID)
+	viper.SetDefault("daemon.autoUpdate.profile", AutoUpdateDefaultProfile)
+	viper.SetDefault("daemon.autoUpdate.binaryPath", "")
+	viper.SetDefault("daemon.autoUpdate.stateFile", "")
 	viper.SetDefault("daemon.cloudUrl", "https://mk.solsynth.dev")
 	viper.SetDefault("daemon.cloudSecret", "")
 	viper.SetDefault("daemon.cloudTransport", "auto")
@@ -1513,7 +1608,15 @@ func applyEnvAliases() {
 		"DAEMON_SYSTEMD_INTERVAL": "daemon.systemdInterval", "DAEMON_DATABASE_METRICS_INTERVAL": "daemon.databaseMetricsInterval", "DAEMON_PROCESSES_LIMIT": "daemon.processesLimit",
 		"DAEMON_REQUEST_TIMEOUT": "daemon.requestTimeout",
 		"DAEMON_SCRIPT_TIMEOUT":  "daemon.scriptTimeout", "DAEMON_MAX_BODY_BYTES": "daemon.maxBodyBytes",
-		"DAEMON_MAX_CONCURRENT_RUNS": "daemon.maxConcurrentRuns",
+		"DAEMON_MAX_CONCURRENT_RUNS":          "daemon.maxConcurrentRuns",
+		"DAEMON_AUTO_UPDATE_ENABLED":          "daemon.autoUpdate.enabled",
+		"DAEMON_AUTO_UPDATE_CHANNEL":          "daemon.autoUpdate.channel",
+		"DAEMON_AUTO_UPDATE_INTERVAL":         "daemon.autoUpdate.interval",
+		"DAEMON_AUTO_UPDATE_DISTRIBUTION_API": "daemon.autoUpdate.distributionApi",
+		"DAEMON_AUTO_UPDATE_PRODUCT_ID":       "daemon.autoUpdate.productId",
+		"DAEMON_AUTO_UPDATE_PROFILE":          "daemon.autoUpdate.profile",
+		"DAEMON_AUTO_UPDATE_BINARY_PATH":      "daemon.autoUpdate.binaryPath",
+		"DAEMON_AUTO_UPDATE_STATE_FILE":       "daemon.autoUpdate.stateFile",
 	}
 	for env, key := range aliases {
 		if value, ok := os.LookupEnv(env); ok {
@@ -1920,6 +2023,54 @@ func (c *Config) ValidateDaemon() error {
 	}
 	if err := validatePriv(c.Daemon.Priv, c.Daemon.Files); err != nil {
 		return err
+	}
+	if err := validateAutoUpdate(c.Daemon.AutoUpdate, transport); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateAutoUpdate checks the self-update policy. An enabled updater must
+// have a usable DistributionCenter endpoint, product id, interval, helper
+// profile name and absolute staging/state paths.
+func validateAutoUpdate(cfg AutoUpdateConfig, transport string) error {
+	if cfg.Interval < 0 {
+		return fmt.Errorf("daemon.autoUpdate.interval must not be negative")
+	}
+	if channel := strings.ToLower(strings.TrimSpace(cfg.Channel)); channel != "" && !channelNamePattern.MatchString(channel) {
+		return fmt.Errorf("daemon.autoUpdate.channel must match [a-z0-9][a-z0-9_-]*")
+	}
+	if profile := strings.TrimSpace(cfg.Profile); profile != "" && !privfs.ValidProfileName(profile) {
+		return fmt.Errorf("daemon.autoUpdate.profile must match [a-z0-9][a-z0-9_-]*")
+	}
+	for name, path := range map[string]string{
+		"daemon.autoUpdate.binaryPath": cfg.BinaryPath,
+		"daemon.autoUpdate.stateFile":  cfg.StateFile,
+	} {
+		if path == "" {
+			continue
+		}
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+			return fmt.Errorf("%s must be an absolute, clean path", name)
+		}
+	}
+	if !cfg.Enabled {
+		return nil
+	}
+	if transport == "stdio" {
+		return fmt.Errorf("daemon.autoUpdate.enabled requires the http transport")
+	}
+	if cfg.Interval <= 0 {
+		return fmt.Errorf("daemon.autoUpdate.interval must be positive when auto-update is enabled")
+	}
+	if strings.TrimSpace(cfg.DistributionAPI) == "" {
+		return fmt.Errorf("daemon.autoUpdate.distributionApi is required when auto-update is enabled")
+	}
+	if err := ValidateCloudURL(cfg.DistributionAPI); err != nil {
+		return fmt.Errorf("daemon.autoUpdate.distributionApi %w", err)
+	}
+	if !productIDPattern.MatchString(strings.TrimSpace(cfg.ProductID)) {
+		return fmt.Errorf("daemon.autoUpdate.productId must match [A-Za-z0-9][A-Za-z0-9_-]*")
 	}
 	return nil
 }

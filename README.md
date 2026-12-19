@@ -119,6 +119,13 @@ GET /health
   `GET /api/v1/updates` answers "is this container outdated?" without pulling
   anything. `container.pull` fetches the container's image and
   `container.update` recreates a compose-managed container on it.
+- Automatic daemon self-update (`[daemon.autoUpdate]`, off by default): polls
+  DistributionCenter on `autoUpdate.interval`, verifies the release artifact's
+  SHA-256, installs the `maidcafe-daemon` binary and re-execs itself, so a
+  managed host no longer needs MaidKit to apply daemon updates. A writable
+  executable is replaced atomically; a root-owned `/usr/local/bin` install
+  stages the binary under the daemon account and installs a launcher through
+  the privileged helper. See [Automatic daemon updates](#automatic-daemon-updates).
 - Hot reload: the daemon watches its config file and the action/alarm/job
   fragment directories, `systemctl reload`/SIGHUP re-reads them, and
   `PATCH /api/v1/config` patches a safe subset of `[daemon]` keys — in every
@@ -1297,7 +1304,9 @@ the action/alarm/job fragment directories are watched, debounced), SIGHUP
 the result and swaps the reloadable components atomically: webhook/action
 tables, jobs, alarms, runtime groups, watched processes, collector intervals,
 timeouts, body limits, concurrency, and the cloud endpoint. A failed load or
-validation keeps the previous state; the daemon never restarts itself.
+validation keeps the previous state; a reload never restarts the daemon. The
+separate opt-in self-update is the one path that replaces the executable and
+restarts the process; see below.
 
 `GET /api/v1/config` returns the merged configuration with secrets redacted
 (metrics/cloud secrets and webhook secrets are never exposed) plus the
@@ -1326,6 +1335,75 @@ Example response:
   "stderr": ""
 }
 ```
+
+### Automatic daemon updates
+
+`[daemon.autoUpdate]` lets the daemon update itself in the background and
+restart without MaidKit or a client connection. It is off by default because
+enabling it lets the daemon replace its own executable and run a downloaded
+build:
+
+```toml
+[daemon.autoUpdate]
+enabled = true
+# Empty derives the channel from daemon.version: a 6-char hex build id
+# follows "rolling"; anything else follows "stable".
+channel = "rolling"
+interval = "6h"
+```
+
+`GET /api/v1/self-update` (metrics secret) reports the current/latest version,
+last check time/error and whether a restart is pending.
+
+The updater runs only in the `http` transport. On each interval it calls
+DistributionCenter's public endpoint
+`GET {distributionApi}/products/{productId}/update?current_version=&channel=&os=&architecture=`
+(defaults: `https://dx.solsynth.dev/api` and the published MaidCafe daemon
+product id). Rolling build ids are commit hashes and not ordered as versions,
+so when that endpoint reports no update for a rolling build the daemon also
+asks the channel's newest release listing and uses it when its version differs.
+A release is installed only when it names an artifact for
+`runtime.GOOS`/`runtime.GOARCH` with a SHA-256; the compressed archive is
+downloaded to a temporary directory, its size and SHA-256 are verified, and
+the contained `maidcafe-daemon` binary is extracted with bounded sizes.
+
+Installation depends on where the executable lives:
+
+- **Writable executable directory** (a hand install or a binary owned by the
+  daemon account): the new binary is written to a temporary file in the same
+  directory, chmod `0755`, atomically renamed over the running executable, and
+  the process re-execs that path in place. The PID stays the same, so systemd
+  keeps the service active and `Restart=on-failure` is not involved.
+- **Root-owned executable** (the standard `/usr/local/bin/maidcafe-daemon`
+  install): the daemon cannot replace the file itself. It stages the new
+  binary at `daemon.autoUpdate.binaryPath` (default
+  `<home>/bin/maidcafe-daemon`, usually `/var/lib/maidcafe/bin/maidcafe-daemon`)
+  and replaces the installed executable with a small `/bin/sh` launcher that
+  `exec`s the staged binary. The launcher write goes through the existing
+  `maidkit-priv fs write` profile; grant the executable's directory in
+  `/etc/maidkit/priv.toml`:
+
+  ```toml
+  [[profiles]]
+  name = "maidcafe-self-update"
+  path = "/usr/local/bin"
+  modes = ["0755"]
+  ```
+
+  and install the helper's sudoers rule (`maidkit-priv sudoers`). From then on
+  the running binary is the staged file inside the daemon's own writable
+  directory, so later updates replace it directly without the helper. Prefer a
+  dedicated directory for new installs when possible; a profile grants the
+  helper's write verbs inside the directory it names.
+
+The applied version and binary digest are written atomically to
+`daemon.autoUpdate.stateFile` (default `self-update.json` beside
+`metricsHistoryPath`, e.g. `/var/lib/maidcafe/self-update.json`). On startup
+the version is adopted only when the digest matches the running executable, so
+a manual reinstall does not inherit stale state; `config.toml`'s `version` is
+also updated when its directory is writable. The daemon then shuts down HTTP,
+terminals, agent sessions and tasks before re-execing the new binary. Windows
+is not supported by the self-update restart path.
 
 ## Configuration
 
@@ -1596,15 +1674,20 @@ an operator TLS front it is plain `ws://`, so a dedicated
 shell. A cloud-relayed session additionally passes through the cloud, which
 terminates TLS and can therefore read the session; the direct endpoint does not.
 
-Update checks are the one daemon feature that talks to a third party on its own
-initiative: they request a manifest from the registry an image names, over
-HTTPS, on the check cadence. They read the daemon account's own runtime auth
-file for that registry when one exists — the same credential a `podman pull` or
-`docker pull` run by that account would use — and never log it, never send it
-anywhere but the registry's own token endpoint, and never send it over plain
-HTTP: a registry dialled over TLS can only name a token endpoint over TLS.
-`updateCheckInterval = 0` turns the cadence off entirely, and each container can
-still be checked on demand.
+Update checks and the opt-in self-update are the daemon features that talk to
+a third party on their own initiative: update checks request a manifest from
+the registry an image names, while self-update requests the published release
+from DistributionCenter, over HTTPS on the configured cadence. Update checks
+read the daemon account's own runtime auth file for that registry when one
+exists — the same credential a `podman pull` or `docker pull` run by that
+account would use — and never log it, never send it anywhere but the
+registry's own token endpoint, and never send it over plain HTTP: a registry
+dialled over TLS can only name a token endpoint over TLS. Self-update requires
+the artifact's SHA-256, extracts only the named daemon binary with bounded
+sizes, and uses the privileged helper only for the one launcher write into a
+granted directory. `updateCheckInterval = 0` turns the registry cadence off
+entirely, and each container can still be checked on demand;
+`autoUpdate.enabled` is off by default.
 
 A privileged file root does not widen that boundary; it narrows the daemon's own
 reach. The daemon never holds root: it runs `maidkit-priv` through a

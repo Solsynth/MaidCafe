@@ -44,6 +44,7 @@ type reloadableConfig struct {
 	agent                config.AgentConfig
 	compose              config.ComposeConfig
 	priv                 config.PrivConfig
+	autoUpdate           config.AutoUpdateConfig
 	intervals            reloadableIntervals
 }
 
@@ -91,6 +92,7 @@ func newReloadableConfig(cfg config.DaemonConfig) *reloadableConfig {
 		agent:                cfg.Agent,
 		compose:              cfg.Compose,
 		priv:                 cfg.Priv,
+		autoUpdate:           cfg.AutoUpdate,
 		intervals: reloadableIntervals{
 			metrics:     cfg.MetricsInterval,
 			stream:      cfg.StreamInterval,
@@ -155,7 +157,12 @@ func (a *App) applyReload(cfg config.DaemonConfig) {
 	if a.logAlerts != nil {
 		a.logAlerts.SetAlerts(cfg.LogAlerts)
 	}
-	// one up when cloud configuration appeared on a host that had none.
+	// A configured cloud publisher is reloaded in place; the constructor is
+	// only needed to bring one up when cloud configuration appeared on a host
+	// that had none.
+	if a.stateVersion != "" {
+		cfg.Version = a.stateVersion
+	}
 	rt := newReloadableConfig(cfg)
 	if pub := a.publish(); pub != nil {
 		pub.Reload(cfg.CloudURL, cfg.CloudSecret, cfg.ID)
@@ -172,6 +179,15 @@ func (a *App) applyReload(cfg config.DaemonConfig) {
 		"actions", len(cfg.Actions), "alarms", len(cfg.Alarms), "jobs", len(cfg.Jobs),
 		"runtimes", len(cfg.Runtimes), "cloud_url", cfg.CloudURL,
 	)
+}
+
+// effectiveVersion returns the applied self-update version when the running
+// executable matches the recorded digest, otherwise the configured version.
+func (a *App) effectiveVersion(configured string) string {
+	if a.stateVersion != "" {
+		return a.stateVersion
+	}
+	return configured
 }
 
 // watchConfig watches the config file and the fragment directories and calls

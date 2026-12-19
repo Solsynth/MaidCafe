@@ -64,11 +64,18 @@ type App struct {
 	// priv runs the root-capable helper for writes inside a privileged file
 	// root. Nil when this host has no way to elevate (no sudo and not root);
 	// a privileged write then reports that instead of failing on permissions.
-	priv       *privRunner
-	server     *http.Server
-	listenerMu sync.RWMutex
-	listener   net.Listener
-	logger     *slog.Logger
+	priv *privRunner
+	// selfUpdate checks DistributionCenter for a newer daemon build, verifies
+	// the artifact, installs it and signals Run to re-exec the new binary.
+	selfUpdate *selfUpdater
+	// stateVersion is the version recorded for the running executable by the
+	// self-update state file, if one matches its digest. It overrides the
+	// on-disk daemon.version across reloads.
+	stateVersion string
+	server       *http.Server
+	listenerMu   sync.RWMutex
+	listener     net.Listener
+	logger       *slog.Logger
 	// configPath is the TOML file the daemon was started with; empty means
 	// environment-only configuration (hot reload and the config API are
 	// disabled then).
@@ -93,6 +100,11 @@ func NewApp(cfg config.DaemonConfig, logger *slog.Logger) (*App, error) {
 	}
 	if logger == nil {
 		logger = slog.Default()
+	}
+	appliedVersion := ""
+	if version, ok := resolveAppliedVersion(cfg); ok {
+		appliedVersion = version
+		cfg.Version = version
 	}
 	audit := NewAuditLogger(cfg.AuditPath, logger)
 	executor := NewWebhookExecutor(cfg)
@@ -161,8 +173,10 @@ func NewApp(cfg config.DaemonConfig, logger *slog.Logger) (*App, error) {
 		terminal:        newTerminalManager(logger, audit),
 		agentMgr:        agent.NewManager(cfg.Agent, logger),
 		priv:            priv,
+		stateVersion:    appliedVersion,
 		logger:          logger,
 	}
+	app.selfUpdate = newSelfUpdater(app)
 	app.logAlerts.SetAlerts(cfg.LogAlerts)
 	app.rt.Store(newReloadableConfig(cfg))
 	app.agent = newAgentManager(func() config.AgentConfig {
@@ -379,6 +393,9 @@ func NewApp(cfg config.DaemonConfig, logger *slog.Logger) (*App, error) {
 	// Cached update statuses for every container, in one request and without
 	// touching a registry.
 	router.GET("/api/v1/updates", authorizeMetrics, app.handleContainerUpdates)
+	// Background daemon self-update status: last check, latest release and
+	// whether a restart is pending. Configuration lives in [daemon.autoUpdate].
+	router.GET("/api/v1/self-update", authorizeMetrics, app.handleSelfUpdateStatus)
 	// One-shot database health snapshot (same payload as the
 	// `databaseMetrics` SSE event).
 	router.GET("/api/v1/database-metrics", authorizeMetrics, func(c *gin.Context) {
@@ -792,27 +809,30 @@ func (a *App) ListenAddr() string {
 }
 
 func (a *App) Run(ctx context.Context) error {
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 	// The relay is outbound and needs no listener, so it runs in both
 	// transports and stops with the app context.
 	if a.terminalRelay != nil {
-		go a.terminalRelay.Run(ctx)
+		go a.terminalRelay.Run(runCtx)
 	}
 	if a.agentRelay != nil {
-		go a.agentRelay.Run(ctx)
+		go a.agentRelay.Run(runCtx)
 	}
 	if strings.EqualFold(strings.TrimSpace(a.cfg.Transport), "stdio") {
-		return a.runStdio(ctx)
+		return a.runStdio(runCtx)
 	}
 	if err := a.Start(); err != nil {
 		return err
 	}
 	a.metrics.Record()
 	if a.relay != nil {
-		go a.relay.Run(ctx)
+		go a.relay.Run(runCtx)
 	}
-	a.startStreamCollectors(ctx)
-	go a.jobs.Run(ctx)
-	go a.watchConfig(ctx)
+	a.startStreamCollectors(runCtx)
+	a.startSelfUpdater(runCtx)
+	go a.jobs.Run(runCtx)
+	go a.watchConfig(runCtx)
 	// The metrics cadence is reloadable, so a fixed ticker cannot capture it;
 	// a 1s base tick checks the current interval instead.
 	base := time.NewTicker(time.Second)
@@ -827,6 +847,18 @@ func (a *App) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return shutdown()
+		case <-a.selfUpdateRestartCh():
+			shutdownErr := shutdown()
+			cancelRun()
+			if shutdownErr != nil {
+				a.logger.Warn("self-update shutdown was incomplete", "error", shutdownErr)
+			}
+			path := a.selfUpdate.restartExecPath()
+			a.logger.Info("restarting daemon after self-update", "executable", path)
+			if err := a.selfUpdate.exec(path); err != nil {
+				return fmt.Errorf("self-update restart: %w", err)
+			}
+			return ErrSelfUpdateRestart
 		case now := <-base.C:
 			interval := a.rt.Load().intervals.metrics
 			if interval <= 0 || now.Sub(lastMetrics) < interval {
@@ -866,6 +898,15 @@ func (a *App) Run(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+// selfUpdateRestartCh returns the restart signal channel, or a nil channel
+// (blocks forever in select) for an App built without a self-updater.
+func (a *App) selfUpdateRestartCh() <-chan struct{} {
+	if a.selfUpdate == nil {
+		return nil
+	}
+	return a.selfUpdate.restartCh
 }
 
 func (a *App) Shutdown(ctx context.Context) error {

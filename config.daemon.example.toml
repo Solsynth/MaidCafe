@@ -91,6 +91,36 @@ scriptTimeout = "30s"
 maxBodyBytes = 65536
 maxConcurrentRuns = 4
 
+# Automatic daemon self-update. Off by default: enabling it lets the daemon
+# poll DistributionCenter, verify the release artifact's SHA-256, install the
+# binary and re-exec itself. Requires the http transport.
+[daemon.autoUpdate]
+enabled = false
+# Release channel. Empty derives it from daemon.version: a six-character hex
+# build id follows "rolling", anything else follows "stable".
+# channel = "rolling"
+# How often to check for a newer build.
+interval = "6h"
+# DistributionCenter API and the MaidCafe daemon product id.
+# distributionApi = "https://dx.solsynth.dev/api"
+# productId = "36221713-7909-4132-bfca-d800bd69fdc2"
+# For the standard root-owned /usr/local/bin install, the daemon stages the
+# new binary under binaryPath and replaces the installed executable with a
+# tiny launcher that execs it. Writing that launcher goes through maidkit-priv,
+# using this profile (grant the executable's directory in /etc/maidkit/priv.toml
+# and install the helper's sudoers rule):
+#   [[profiles]]
+#   name = "maidcafe-self-update"
+#   path = "/usr/local/bin"
+#   modes = ["0755"]
+# profile = "maidcafe-self-update"
+# Empty binaryPath derives <home>/bin/maidcafe-daemon. Empty stateFile derives
+# self-update.json beside metricsHistoryPath; the state records the installed
+# version and binary digest so /health and update checks report it even when
+# config.toml is not writable.
+# binaryPath = "/var/lib/maidcafe/bin/maidcafe-daemon"
+# stateFile = "/var/lib/maidcafe/self-update.json"
+
 [[daemon.webhooks]]
 name = "backup"
 secret = "replace-with-local-webhook-secret"
