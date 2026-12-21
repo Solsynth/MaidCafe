@@ -88,7 +88,7 @@ func (d *rpcDriver) send(ctx context.Context, req InputRequest) error {
 		d.active = true
 		d.interrupted = false
 		d.mu.Unlock()
-		go d.deliverPrompt(promptID, req.Text)
+		go d.deliverPrompt(promptID, req.Text, req.Images)
 		return nil
 	}
 	var commandType string
@@ -110,7 +110,7 @@ func (d *rpcDriver) Send(ctx context.Context, req InputRequest) error {
 	return d.send(ctx, req)
 }
 
-func (d *rpcDriver) deliverPrompt(promptID, text string) {
+func (d *rpcDriver) deliverPrompt(promptID, text string, images []Image) {
 	ctx, cancel := context.WithTimeout(context.Background(), rpcStartTimeout+10*time.Second)
 	defer cancel()
 	if err := d.ensureStarted(ctx); err != nil {
@@ -132,9 +132,26 @@ func (d *rpcDriver) deliverPrompt(promptID, text string) {
 		return
 	}
 	d.mu.Unlock()
-	if err := d.writeMap(map[string]any{
+	payload := map[string]any{
 		"type": "prompt", "message": text, "id": promptID,
-	}); err != nil {
+	}
+	if len(images) > 0 {
+		encoded := make([]map[string]any, 0, len(images))
+		for _, img := range images {
+			if img.DataBase64 == "" {
+				continue
+			}
+			encoded = append(encoded, map[string]any{
+				"type":     "image",
+				"data":     img.DataBase64,
+				"mimeType": firstNonEmpty(img.MimeType, "image/png"),
+			})
+		}
+		if len(encoded) > 0 {
+			payload["images"] = encoded
+		}
+	}
+	if err := d.writeMap(payload); err != nil {
 		d.failTurn("Failed to send prompt: " + err.Error())
 	}
 }

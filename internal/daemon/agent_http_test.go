@@ -64,7 +64,7 @@ func TestAgentHTTPAuthAndDisabled(t *testing.T) {
 		t.Fatalf("anonymous health = %d %v", status, body)
 	}
 	status, body = agentRequest(t, http.MethodGet, base+"/api/v1/agent/health", "metrics-secret", nil)
-	if status != http.StatusOK || body["ok"] != true || body["version"] != float64(1) {
+	if status != http.StatusOK || body["ok"] != true || body["version"] != float64(2) {
 		t.Fatalf("health = %d %v", status, body)
 	}
 	agents, _ := body["agents"].([]any)
@@ -355,5 +355,77 @@ printf '%s\n' '{"type":"text","sessionID":"oc-http","part":{"id":"t1","text":"do
 	firstCap, _ := caps[0].(map[string]any)
 	if firstCap["agent"] != "opencode" || firstCap["available"] != true {
 		t.Fatalf("capability = %v", firstCap)
+	}
+}
+
+func TestAgentHTTPArchiveAckQueueAndPermissions(t *testing.T) {
+	_, base := agentDaemon(t, nil)
+
+	// Create a hook session.
+	status, body := agentRequest(t, http.MethodPost, base+"/api/v1/agent/hooks", "metrics-secret", map[string]any{
+		"agent": "claude",
+		"title": "Paseo Parity Test",
+		"cwd":   t.TempDir(),
+	})
+	if status != http.StatusOK {
+		t.Fatalf("hooks status = %d body = %v", status, body)
+	}
+	id, _ := body["session_id"].(string)
+	if id == "" {
+		t.Fatalf("missing session_id: %v", body)
+	}
+
+	// List pending permissions (empty initially).
+	status, body = agentRequest(t, http.MethodGet, base+"/api/v1/agent/permissions", "metrics-secret", nil)
+	if status != http.StatusOK {
+		t.Fatalf("permissions status = %d body = %v", status, body)
+	}
+	perms, _ := body["permissions"].([]any)
+	if len(perms) != 0 {
+		t.Fatalf("expected 0 pending permissions, got %v", perms)
+	}
+
+	// Archive hides session from default list, but ?include_archived=true returns it.
+	status, body = agentRequest(t, http.MethodPost, base+"/api/v1/agent/sessions/"+id+"/archive", "metrics-secret", nil)
+	if status != http.StatusOK {
+		t.Fatalf("archive status = %d body = %v", status, body)
+	}
+	status, body = agentRequest(t, http.MethodGet, base+"/api/v1/agent/sessions", "metrics-secret", nil)
+	if status != http.StatusOK {
+		t.Fatalf("sessions status = %d body = %v", status, body)
+	}
+	hasSession := func(list []any, target string) bool {
+		for _, item := range list {
+			if m, ok := item.(map[string]any); ok && m["id"] == target {
+				return true
+			}
+		}
+		return false
+	}
+	if list, _ := body["sessions"].([]any); hasSession(list, id) {
+		t.Fatalf("archived session %s leaked into default list", id)
+	}
+	status, body = agentRequest(t, http.MethodGet, base+"/api/v1/agent/sessions?include_archived=true", "metrics-secret", nil)
+	if status != http.StatusOK {
+		t.Fatalf("sessions include_archived status = %d body = %v", status, body)
+	}
+	if list, _ := body["sessions"].([]any); !hasSession(list, id) {
+		t.Fatalf("expected session %s with include_archived=true", id)
+	}
+
+	// Unarchive brings it back.
+	status, body = agentRequest(t, http.MethodPost, base+"/api/v1/agent/sessions/"+id+"/unarchive", "metrics-secret", nil)
+	if status != http.StatusOK {
+		t.Fatalf("unarchive status = %d body = %v", status, body)
+	}
+
+	// Ack attention and clear queue succeed.
+	status, body = agentRequest(t, http.MethodPost, base+"/api/v1/agent/sessions/"+id+"/ack", "metrics-secret", nil)
+	if status != http.StatusOK {
+		t.Fatalf("ack status = %d body = %v", status, body)
+	}
+	status, body = agentRequest(t, http.MethodDelete, base+"/api/v1/agent/sessions/"+id+"/queue", "metrics-secret", nil)
+	if status != http.StatusOK {
+		t.Fatalf("queue clear status = %d body = %v", status, body)
 	}
 }

@@ -58,7 +58,7 @@ type acpDriver struct {
 	thinkingID    string
 	thinkingText  string
 	tools         map[string]Event
-	queue         []string
+	queue         []InputRequest
 }
 
 func newACPDriver(session *Session, mgr *Manager, spec AgentSpec) *acpDriver {
@@ -86,8 +86,10 @@ func (d *acpDriver) Send(ctx context.Context, req InputRequest) error {
 	}
 	if d.active {
 		if mode == InputFollowUp || mode == InputSteer {
-			d.queue = append(d.queue, req.Text)
+			d.queue = append(d.queue, req)
+			queued := queuedTexts(d.queue)
 			d.mu.Unlock()
+			d.session.setQueuedPrompts(queued)
 			return nil
 		}
 		d.mu.Unlock()
@@ -97,8 +99,25 @@ func (d *acpDriver) Send(ctx context.Context, req InputRequest) error {
 	d.interrupted = false
 	d.resetTurnLocked()
 	d.mu.Unlock()
-	go d.deliverPrompt(req.Text)
+	go d.deliverPrompt(req)
 	return nil
+}
+
+func (d *acpDriver) ClearQueue() {
+	d.mu.Lock()
+	d.queue = nil
+	d.mu.Unlock()
+}
+
+func queuedTexts(items []InputRequest) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, len(items))
+	for i, item := range items {
+		out[i] = item.Text
+	}
+	return out
 }
 
 func (d *acpDriver) resetTurnLocked() {
@@ -109,7 +128,7 @@ func (d *acpDriver) resetTurnLocked() {
 	d.tools = map[string]Event{}
 }
 
-func (d *acpDriver) deliverPrompt(text string) {
+func (d *acpDriver) deliverPrompt(input InputRequest) {
 	ctx, cancel := context.WithTimeout(context.Background(), acpStartTimeout+10*time.Second)
 	defer cancel()
 	if err := d.ensureStarted(ctx); err != nil {
@@ -129,9 +148,22 @@ func (d *acpDriver) deliverPrompt(text string) {
 	if closed || !active || sessionID == "" {
 		return
 	}
+	blocks := make([]map[string]any, 0, 1+len(input.Images))
+	blocks = append(blocks, map[string]any{"type": "text", "text": input.Text})
+	for _, img := range input.Images {
+		if img.DataBase64 == "" {
+			continue
+		}
+		mime := firstNonEmpty(img.MimeType, "image/png")
+		blocks = append(blocks, map[string]any{
+			"type":     "image",
+			"data":     img.DataBase64,
+			"mimeType": mime,
+		})
+	}
 	req := map[string]any{
 		"sessionId": sessionID,
-		"prompt":    []map[string]any{{"type": "text", "text": text}},
+		"prompt":    blocks,
 	}
 	id, ch, err := d.sendRequest("session/prompt", req)
 	if err != nil {
@@ -470,11 +502,10 @@ func (d *acpDriver) handleAgentRequest(rawID any, method string, params map[stri
 	}
 	switch method {
 	case "session/request_permission":
-		options, _ := params["options"].([]any)
-		choice := ""
-		preferReject := d.session.configSnapshot().PermissionMode == "plan"
-		best := ""
-		for _, raw := range options {
+		rawOptions, _ := params["options"].([]any)
+		permOptions := make([]PermissionOption, 0, len(rawOptions))
+		var allowOptionID, rejectOptionID string
+		for _, raw := range rawOptions {
 			option, ok := raw.(map[string]any)
 			if !ok {
 				continue
@@ -484,32 +515,79 @@ func (d *acpDriver) handleAgentRequest(rawID any, method string, params map[stri
 				continue
 			}
 			kind := strings.ToLower(strVal(option["kind"]))
-			name := strings.ToLower(strVal(option["name"]))
-			if preferReject {
-				if strings.Contains(kind, "reject") || strings.Contains(name, "reject") || strings.Contains(name, "deny") {
-					choice = id
-					break
+			label := firstNonEmpty(strVal(option["name"]), strVal(option["label"]), id)
+			behavior := "allow"
+			if strings.Contains(kind, "reject") || strings.Contains(strings.ToLower(label), "reject") || strings.Contains(strings.ToLower(label), "deny") {
+				behavior = "deny"
+				if rejectOptionID == "" {
+					rejectOptionID = id
 				}
-				continue
+			} else if strings.Contains(kind, "allow_once") || kind == "allow" {
+				allowOptionID = id
+			} else if allowOptionID == "" && (strings.Contains(kind, "allow") || strings.Contains(strings.ToLower(label), "allow") || strings.Contains(strings.ToLower(label), "approve")) {
+				allowOptionID = id
 			}
-			if strings.Contains(kind, "allow_once") || strings.Contains(kind, "allow_once") || kind == "allow" {
-				choice = id
-				break
+			permOptions = append(permOptions, PermissionOption{
+				ID: id, Label: label, Behavior: behavior, Kind: kind,
+			})
+		}
+
+		mode := d.session.configSnapshot().PermissionMode
+		// In fullAccess mode, auto-approve immediately like Paseo's unattended mode.
+		if mode == "fullAccess" {
+			if allowOptionID != "" {
+				respond(map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": allowOptionID}})
+			} else {
+				respond(map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
 			}
-			if strings.Contains(kind, "allow") || strings.Contains(name, "allow") || strings.Contains(name, "approve") {
-				if best == "" {
-					best = id
+			return
+		}
+
+		// Surface interactive permission request to clients in a goroutine so
+		// stdout reading is never blocked while waiting for user approval.
+		toolCall, _ := params["toolCall"].(map[string]any)
+		toolName := firstNonEmpty(strVal(toolCall["kind"]), strVal(toolCall["toolName"]), strVal(params["toolName"]), "tool")
+		title := firstNonEmpty(strVal(toolCall["title"]), strVal(params["title"]), summarizeToolCall(toolName, toolCall["rawInput"]))
+		desc := firstNonEmpty(strVal(params["description"]), strVal(toolCall["description"]))
+		rawInput := toolCall["rawInput"]
+		var inputStr string
+		if rawInput != nil {
+			inputStr = prettyJSON(rawInput)
+		}
+		var detail *ToolCallDetail
+		if toolName != "" {
+			detail = BuildToolCallDetail(toolName, rawInput, "")
+		}
+		permReq := PermissionRequest{
+			Kind:        PermissionKindTool,
+			Name:        toolName,
+			Title:       title,
+			Description: desc,
+			Input:       inputStr,
+			Detail:      detail,
+			Options:     permOptions,
+		}
+		go func() {
+			d.finalizeStreams()
+			resp, err := d.session.requestPermission(context.Background(), permReq)
+			if err != nil {
+				respond(map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
+				return
+			}
+			chosen := trimSpace(resp.OptionID)
+			if chosen == "" {
+				if resp.Behavior == "allow" {
+					chosen = allowOptionID
+				} else {
+					chosen = rejectOptionID
 				}
 			}
-		}
-		if choice == "" {
-			choice = best
-		}
-		if choice != "" {
-			respond(map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": choice}})
-		} else {
-			respond(map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
-		}
+			if chosen != "" {
+				respond(map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": chosen}})
+			} else {
+				respond(map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
+			}
+		}()
 	default:
 		fail(-32601, "method not supported by MaidCafe ACP client: "+method)
 	}
@@ -543,10 +621,11 @@ func (d *acpDriver) emitChunk(kind, text string) {
 		}
 	}
 	d.mu.Unlock()
-	d.session.emit(event)
+	d.session.emitCoalesced(event)
 }
 
 func (d *acpDriver) finalizeStreams() {
+	d.session.flushCoalescer()
 	d.mu.Lock()
 	var events []Event
 	if d.assistantID != "" {
@@ -707,10 +786,11 @@ func (d *acpDriver) handleToolUpdate(update map[string]any) {
 		event.ToolOutput = rawOutput
 	}
 	event.ToolStatus = status
+	event.ToolDetail = BuildToolCallDetail(event.ToolName, rawInput, event.ToolOutput)
 	d.mu.Lock()
 	d.tools[callID] = event
 	d.mu.Unlock()
-	d.session.emit(event)
+	d.session.emitCoalesced(event)
 }
 
 func rawString(value any) string {
@@ -909,11 +989,13 @@ func (d *acpDriver) finishTurn() {
 	if len(d.queue) > 0 {
 		next := d.queue[0]
 		d.queue = d.queue[1:]
+		queued := queuedTexts(d.queue)
 		d.active = true
 		d.interrupted = false
 		d.turnSeq++
 		d.resetTurnLocked()
 		d.mu.Unlock()
+		d.session.setQueuedPrompts(queued)
 		d.session.setStatus(StatusRunning)
 		go d.deliverPrompt(next)
 		return
@@ -921,6 +1003,7 @@ func (d *acpDriver) finishTurn() {
 	d.active = false
 	d.interrupted = false
 	d.mu.Unlock()
+	d.session.setQueuedPrompts(nil)
 	d.session.setStatus(StatusIdle)
 }
 

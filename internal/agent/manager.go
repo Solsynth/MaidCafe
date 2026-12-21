@@ -552,9 +552,21 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionView, err
 	if !validPermissionMode(permission) {
 		return SessionView{}, NewError(400, "invalid permission mode %q", req.PermissionMode)
 	}
+	var wt worktreeInfo
+	if req.CreateWorktree {
+		wt, err = m.createWorktree(ctx, cwd, req.WorktreeBranch, req.WorktreeBase)
+		if err != nil {
+			return SessionView{}, err
+		}
+		cwd = wt.Path
+	}
 	title := trimSpace(req.Title)
 	if title == "" {
-		title = spec.Name + " · " + baseName(cwd)
+		if wt.Branch != "" {
+			title = spec.Name + " · " + wt.Branch
+		} else {
+			title = spec.Name + " · " + baseName(cwd)
+		}
 	}
 	model := trimSpace(req.Model)
 	if model == "default" {
@@ -563,8 +575,17 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionView, err
 	effort := trimSpace(req.ReasoningEffort)
 
 	m.mu.Lock()
-	if len(m.sessions) >= m.maxSessions() {
+	activeCount := 0
+	for _, existing := range m.sessions {
+		if !existing.isArchived() && !existing.isDeleted() {
+			activeCount++
+		}
+	}
+	if activeCount >= m.maxSessions() {
 		m.mu.Unlock()
+		if wt.Path != "" {
+			m.removeWorktree(context.Background(), wt.MainRepoRoot, wt.Path)
+		}
 		return SessionView{}, NewError(429, "too many agent sessions (max %d)", m.maxSessions())
 	}
 	id := newSessionID()
@@ -572,6 +593,22 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionView, err
 	session.model = model
 	session.reasoningEffort = effort
 	session.permissionMode = permission
+	session.systemPrompt = trimSpace(req.SystemPrompt)
+	if len(req.Labels) > 0 {
+		session.labels = make(map[string]string, len(req.Labels))
+		for k, v := range req.Labels {
+			key := trimSpace(k)
+			val := trimSpace(v)
+			if key != "" && val != "" {
+				session.labels[key] = val
+			}
+		}
+	}
+	if wt.Path != "" {
+		session.worktreeBranch = wt.Branch
+		session.mainRepoRoot = wt.MainRepoRoot
+		session.ownedWorktree = true
+	}
 	if backend == BackendTmux {
 		session.tmuxSession = "maidagent-" + spec.ID + "-" + id[:8]
 		session.command = spec.Name
@@ -583,6 +620,9 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (SessionView, err
 		m.mu.Lock()
 		delete(m.sessions, id)
 		m.mu.Unlock()
+		if wt.Path != "" {
+			m.removeWorktree(context.Background(), wt.MainRepoRoot, wt.Path)
+		}
 		return SessionView{}, err
 	}
 	session.persistNow()
@@ -721,8 +761,14 @@ func (m *Manager) session(id string) (*Session, error) {
 	return session, nil
 }
 
-// List returns every session sorted newest first.
+// List returns active (non-archived) sessions sorted newest first.
 func (m *Manager) List() []SessionView {
+	return m.ListFiltered(false)
+}
+
+// ListFiltered returns sessions sorted newest first, optionally including
+// archived sessions.
+func (m *Manager) ListFiltered(includeArchived bool) []SessionView {
 	m.mu.RLock()
 	sessions := make([]*Session, 0, len(m.sessions))
 	for _, session := range m.sessions {
@@ -734,6 +780,9 @@ func (m *Manager) List() []SessionView {
 		if session.isDeleted() {
 			continue
 		}
+		if !includeArchived && session.isArchived() {
+			continue
+		}
 		views = append(views, session.viewNoCommands())
 	}
 	sort.SliceStable(views, func(i, j int) bool {
@@ -743,6 +792,49 @@ func (m *Manager) List() []SessionView {
 		return views[i].UpdatedAt > views[j].UpdatedAt
 	})
 	return views
+}
+
+// Archive marks a session as archived and stops its active driver while
+// preserving its conversation history on disk.
+func (m *Manager) Archive(id string) (SessionView, error) {
+	session, err := m.session(id)
+	if err != nil {
+		return SessionView{}, err
+	}
+	_ = session.abort(context.Background())
+	view := session.setArchived(true)
+	session.persistNow()
+	return view, nil
+}
+
+// Unarchive restores an archived session back to the active list.
+func (m *Manager) Unarchive(id string) (SessionView, error) {
+	session, err := m.session(id)
+	if err != nil {
+		return SessionView{}, err
+	}
+	view := session.setArchived(false)
+	session.persistNow()
+	return view, nil
+}
+
+// AckAttention clears non-blocking attention flags (finished/error) once the
+// user has viewed the session.
+func (m *Manager) AckAttention(id string) (SessionView, error) {
+	session, err := m.session(id)
+	if err != nil {
+		return SessionView{}, err
+	}
+	return session.ackAttention(), nil
+}
+
+// ClearQueue drops any buffered follow-up prompts waiting behind an active turn.
+func (m *Manager) ClearQueue(id string) error {
+	session, err := m.session(id)
+	if err != nil {
+		return err
+	}
+	return session.clearQueue()
 }
 
 // Get returns one session snapshot with its command catalog.
@@ -810,8 +902,8 @@ func (m *Manager) Commands(id string) ([]SlashCommand, error) {
 	return cloneCommands(session.commands), nil
 }
 
-// Delete closes a session, terminating its process/tmux session, and removes
-// its persisted history.
+// Delete closes a session, terminating its process/tmux session, cleaning up
+// any daemon-owned git worktree, and removing its persisted history.
 func (m *Manager) Delete(id string) error {
 	m.mu.Lock()
 	session := m.sessions[id]
@@ -822,7 +914,16 @@ func (m *Manager) Delete(id string) error {
 	if session == nil {
 		return NewError(404, "session not found")
 	}
+	session.mu.Lock()
+	ownedWorktree := session.ownedWorktree
+	mainRoot := session.mainRepoRoot
+	wtPath := session.cwd
+	session.mu.Unlock()
+
 	session.markDeleted()
+	if ownedWorktree && mainRoot != "" && wtPath != "" {
+		m.removeWorktree(context.Background(), mainRoot, wtPath)
+	}
 	if m.historyPath != "" {
 		_ = os.Remove(filepath.Join(m.historyPath, id+".json"))
 	}

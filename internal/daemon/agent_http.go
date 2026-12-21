@@ -27,10 +27,16 @@ const agentMaxBodyBytes = 64 << 20
 func (a *App) mountAgentRoutes(router *gin.Engine) {
 	router.GET("/api/v1/agent/health", a.handleAgentHealth)
 	router.GET("/api/v1/agent/capabilities", a.handleAgentCapabilities)
+	router.GET("/api/v1/agent/permissions", a.handleAgentPermissionsList)
 	router.GET("/api/v1/agent/sessions", a.handleAgentSessions)
 	router.POST("/api/v1/agent/sessions", a.handleAgentStart)
 	router.GET("/api/v1/agent/sessions/:id", a.handleAgentSessionGet)
 	router.DELETE("/api/v1/agent/sessions/:id", a.handleAgentSessionDelete)
+	router.POST("/api/v1/agent/sessions/:id/archive", a.handleAgentArchive)
+	router.POST("/api/v1/agent/sessions/:id/unarchive", a.handleAgentUnarchive)
+	router.POST("/api/v1/agent/sessions/:id/ack", a.handleAgentAck)
+	router.DELETE("/api/v1/agent/sessions/:id/queue", a.handleAgentQueueClear)
+	router.POST("/api/v1/agent/sessions/:id/permissions/:requestId", a.handleAgentPermissionRespond)
 	router.GET("/api/v1/agent/sessions/:id/events", a.handleAgentEvents)
 	router.GET("/api/v1/agent/sessions/:id/stream", a.handleAgentEventsStream)
 	router.POST("/api/v1/agent/sessions/:id/input", a.handleAgentInput)
@@ -184,9 +190,11 @@ func (a *App) handleAgentSessions(c *gin.Context) {
 	if !ok {
 		return
 	}
+	includeArchived := strings.EqualFold(strings.TrimSpace(c.Query("include_archived")), "1") ||
+		strings.EqualFold(strings.TrimSpace(c.Query("include_archived")), "true")
 	sessions := make([]any, 0, 8)
 	ownTmux := make(map[string]bool)
-	for _, view := range a.agentMgr.List() {
+	for _, view := range a.agentMgr.ListFiltered(includeArchived) {
 		sessions = append(sessions, view)
 		if view.TmuxSession != "" {
 			ownTmux[view.TmuxSession] = true
@@ -203,6 +211,81 @@ func (a *App) handleAgentSessions(c *gin.Context) {
 		"ok": true, "sessions": sessions, "tmux": tmuxInstalled,
 		"agents": agentCatalogViews(policy),
 	})
+}
+
+func (a *App) handleAgentPermissionsList(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	perms := a.agentMgr.ListPendingPermissions()
+	if perms == nil {
+		perms = []agent.PermissionRequest{}
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "permissions": perms})
+}
+
+func (a *App) handleAgentPermissionRespond(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	var resp agent.PermissionResponse
+	if !a.readAgentJSON(c, 64<<10, &resp) {
+		return
+	}
+	if err := a.agentMgr.RespondPermission(c.Param("id"), c.Param("requestId"), resp); err != nil {
+		writeAgentError(c, err)
+		return
+	}
+	view, _ := a.agentMgr.Get(c.Param("id"))
+	c.JSON(http.StatusOK, gin.H{"ok": true, "session": view})
+}
+
+func (a *App) handleAgentArchive(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	view, err := a.agentMgr.Archive(c.Param("id"))
+	if err != nil {
+		writeAgentError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "session": view})
+}
+
+func (a *App) handleAgentUnarchive(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	view, err := a.agentMgr.Unarchive(c.Param("id"))
+	if err != nil {
+		writeAgentError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "session": view})
+}
+
+func (a *App) handleAgentAck(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	view, err := a.agentMgr.AckAttention(c.Param("id"))
+	if err != nil {
+		writeAgentError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "session": view})
+}
+
+func (a *App) handleAgentQueueClear(c *gin.Context) {
+	if _, ok := a.agentGate(c); !ok {
+		return
+	}
+	if err := a.agentMgr.ClearQueue(c.Param("id")); err != nil {
+		writeAgentError(c, err)
+		return
+	}
+	view, _ := a.agentMgr.Get(c.Param("id"))
+	c.JSON(http.StatusOK, gin.H{"ok": true, "session": view})
 }
 
 func (a *App) handleAgentStart(c *gin.Context) {
@@ -411,16 +494,17 @@ func (a *App) handleAgentInput(c *gin.Context) {
 	}
 	id := c.Param("id")
 	var req struct {
-		Text   string `json:"text"`
-		Submit *bool  `json:"submit"`
-		Mode   string `json:"mode"`
+		Text   string        `json:"text"`
+		Submit *bool         `json:"submit"`
+		Mode   string        `json:"mode"`
+		Images []agent.Image `json:"images"`
 	}
-	if !a.readAgentJSON(c, 1<<20, &req) {
+	if !a.readAgentJSON(c, 16<<20, &req) {
 		return
 	}
 	if _, found := a.ownSession(id); found {
 		if err := a.agentMgr.Input(c.Request.Context(), id, agent.InputRequest{
-			Text: req.Text, Submit: req.Submit, Mode: req.Mode,
+			Text: req.Text, Submit: req.Submit, Mode: req.Mode, Images: req.Images,
 		}); err != nil {
 			writeAgentError(c, err)
 			return

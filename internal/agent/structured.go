@@ -55,7 +55,9 @@ func (d *structuredDriver) Send(ctx context.Context, req InputRequest) error {
 	if d.running {
 		if mode == InputFollowUp || mode == InputSteer {
 			d.queue = append(d.queue, req.Text)
+			queued := append([]string(nil), d.queue...)
 			d.mu.Unlock()
+			d.session.setQueuedPrompts(queued)
 			return nil
 		}
 		d.mu.Unlock()
@@ -66,6 +68,12 @@ func (d *structuredDriver) Send(ctx context.Context, req InputRequest) error {
 	d.mu.Unlock()
 	go d.runTurn(req.Text)
 	return nil
+}
+
+func (d *structuredDriver) ClearQueue() {
+	d.mu.Lock()
+	d.queue = nil
+	d.mu.Unlock()
 }
 
 func (d *structuredDriver) runTurn(prompt string) {
@@ -206,9 +214,11 @@ func (d *structuredDriver) finishTurn() {
 	if len(d.queue) > 0 {
 		next := d.queue[0]
 		d.queue = d.queue[1:]
+		queued := append([]string(nil), d.queue...)
 		d.running = true
 		d.interrupted = false
 		d.mu.Unlock()
+		d.session.setQueuedPrompts(queued)
 		d.session.setStatus(StatusRunning)
 		go d.runTurn(next)
 		return
@@ -216,6 +226,7 @@ func (d *structuredDriver) finishTurn() {
 	d.running = false
 	d.interrupted = false
 	d.mu.Unlock()
+	d.session.setQueuedPrompts(nil)
 	d.session.setStatus(StatusIdle)
 }
 
@@ -235,6 +246,7 @@ func (d *structuredDriver) Abort(ctx context.Context) error {
 	if !active {
 		return nil
 	}
+	d.session.setQueuedPrompts(nil)
 	d.session.emit(Event{Kind: EventStatus, Text: "Interrupted by user."})
 	if cmd != nil && cmd.Process != nil {
 		proc := cmd.Process
@@ -271,6 +283,7 @@ func buildStructuredArgs(kind, prompt, cwd string, cfg DriverConfig) ([]string, 
 	cleanSession := trimSpace(cfg.ProviderSessionID)
 	cleanModel := trimSpace(cfg.Model)
 	cleanEffort := trimSpace(cfg.ReasoningEffort)
+	cleanSystem := trimSpace(cfg.SystemPrompt)
 	switch kind {
 	case "claude":
 		args := []string{"-p", prompt, "--output-format", "stream-json", "--verbose"}
@@ -282,6 +295,9 @@ func buildStructuredArgs(kind, prompt, cwd string, cfg DriverConfig) ([]string, 
 		}
 		if cleanEffort != "" {
 			args = append(args, "--effort", cleanEffort)
+		}
+		if cleanSystem != "" {
+			args = append(args, "--append-system-prompt", cleanSystem)
 		}
 		switch cfg.PermissionMode {
 		case "acceptEdits":
@@ -301,6 +317,17 @@ func buildStructuredArgs(kind, prompt, cwd string, cfg DriverConfig) ([]string, 
 			if cleanEffort != "" {
 				args = append(args, "-c", "model_reasoning_effort="+cleanEffort)
 			}
+			if cleanSystem != "" {
+				args = append(args, "-c", "developer_instructions="+cleanSystem)
+			}
+			switch cfg.PermissionMode {
+			case "acceptEdits":
+				args = append(args, "--sandbox", "workspace-write")
+			case "plan":
+				args = append(args, "--sandbox", "read-only")
+			case "fullAccess":
+				args = append(args, "--sandbox", "danger-full-access")
+			}
 			args = append(args, cleanSession, prompt)
 			return args, nil
 		}
@@ -310,6 +337,9 @@ func buildStructuredArgs(kind, prompt, cwd string, cfg DriverConfig) ([]string, 
 		}
 		if cleanEffort != "" {
 			args = append(args, "-c", "model_reasoning_effort="+cleanEffort)
+		}
+		if cleanSystem != "" {
+			args = append(args, "-c", "developer_instructions="+cleanSystem)
 		}
 		switch cfg.PermissionMode {
 		case "acceptEdits":

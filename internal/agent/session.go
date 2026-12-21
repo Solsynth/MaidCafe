@@ -18,8 +18,15 @@ type DriverConfig struct {
 	Model             string
 	ReasoningEffort   string
 	PermissionMode    string
+	SystemPrompt      string
 	ProviderSessionID string
 	Title             string
+}
+
+// QueueClearer is an optional interface implemented by drivers that buffer
+// queued follow-up prompts while a turn is active.
+type QueueClearer interface {
+	ClearQueue()
 }
 
 // Driver adapts one execution backend to a Session. Sends are expected to
@@ -68,6 +75,7 @@ type Session struct {
 	model             string
 	reasoningEffort   string
 	permissionMode    string
+	systemPrompt      string
 	providerSessionID string
 	tmuxSession       string
 	tmuxPane          string
@@ -76,14 +84,25 @@ type Session struct {
 	attached          bool
 	managed           bool
 	supportsImages    bool
+	archived          bool
+	archivedAt        time.Time
+	attentionReason   string
+	labels            map[string]string
+	worktreeBranch    string
+	mainRepoRoot      string
+	ownedWorktree     bool
 	lastError         string
 	hudUsed           *int
 	hudWindow         *int
 	hudTodos          []TodoItem
 	hudQueued         *int
 	hudTPS            *float64
+	queuedPrompts     []string
+	pendingPerms      map[string]*pendingPermission
 	createdAt         time.Time
 	updatedAt         time.Time
+	lastActivityAt    time.Time
+	lastUserMessageAt time.Time
 
 	cursor       uint64
 	revision     uint64
@@ -92,6 +111,7 @@ type Session struct {
 	commands     []SlashCommand
 	waiters      []chan struct{}
 	driver       Driver
+	coalescer    *StreamCoalescer
 	persistTimer *time.Timer
 	closed       bool
 	deleted      bool
@@ -99,15 +119,19 @@ type Session struct {
 
 func newSession(mgr *Manager, spec AgentSpec, id, title, cwd string, backend Backend) *Session {
 	now := time.Now().UTC()
-	return &Session{
+	s := &Session{
 		mgr: mgr, spec: spec, id: id,
 		agentID: spec.ID, title: title, cwd: cwd,
 		status: StatusIdle, backend: backend,
 		permissionMode: "standard",
 		managed:        true,
 		supportsImages: spec.SupportsImages,
-		createdAt:      now, updatedAt: now,
+		createdAt:      now, updatedAt: now, lastActivityAt: now,
 	}
+	s.coalescer = NewStreamCoalescer(DefaultCoalesceWindow, func(ev Event) {
+		s.emit(ev)
+	})
+	return s
 }
 
 // ID returns the session identifier.
@@ -130,8 +154,9 @@ func (s *Session) Cwd() string {
 func (s *Session) driverConfigLocked() DriverConfig {
 	return DriverConfig{
 		Model: s.model, ReasoningEffort: s.reasoningEffort,
-		PermissionMode: s.permissionMode, ProviderSessionID: s.providerSessionID,
-		Title: s.title,
+		PermissionMode: s.permissionMode, SystemPrompt: s.systemPrompt,
+		ProviderSessionID: s.providerSessionID,
+		Title:             s.title,
 	}
 }
 
@@ -184,14 +209,43 @@ func (s *Session) stopPersistTimerLocked() {
 	}
 }
 
+// emitCoalesced routes rapid streaming chunks through the Paseo-style
+// leading-edge + trailing-window coalescer so clients aren't flooded while
+// first-token latency stays 0ms.
+func (s *Session) emitCoalesced(event Event) {
+	if s.coalescer != nil {
+		s.coalescer.Push(event)
+		return
+	}
+	s.emit(event)
+}
+
+// flushCoalescer delivers any buffered streaming chunks immediately.
+func (s *Session) flushCoalescer() {
+	if s.coalescer != nil {
+		s.coalescer.Flush()
+	}
+}
+
 // emit appends a new event or replaces the event carrying the same id. Every
 // emission advances the session cursor and wakes long-poll waiters. It returns
 // the event with its assigned id/cursor/timestamp for callers that echo it.
 func (s *Session) emit(event Event) Event {
+	if event.Kind == EventTool && event.ToolDetail == nil && event.ToolName != "" {
+		event.ToolDetail = BuildToolCallDetail(event.ToolName, event.ToolInput, event.ToolOutput)
+	}
 	s.mu.Lock()
 	if s.deleted || s.closed {
 		s.mu.Unlock()
 		return event
+	}
+	now := time.Now().UTC()
+	s.lastActivityAt = now
+	if event.Kind == EventMessage && event.Role == "user" {
+		s.lastUserMessageAt = now
+		if s.attentionReason == AttentionFinished || s.attentionReason == AttentionError {
+			s.attentionReason = ""
+		}
 	}
 	s.cursor++
 	if event.ID == "" {
@@ -201,7 +255,7 @@ func (s *Session) emit(event Event) Event {
 		event.Kind = EventMessage
 	}
 	if event.Timestamp == "" {
-		event.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
+		event.Timestamp = now.Format(time.RFC3339Nano)
 	}
 	event.Cursor = s.cursor
 	replaced := false
@@ -230,13 +284,13 @@ func (s *Session) emit(event Event) Event {
 // applyDelta turns a decoder delta into emitted events and metadata updates.
 func (s *Session) applyDelta(delta Delta, filterUser bool) {
 	for _, update := range delta.Updates {
-		s.emit(update)
+		s.emitCoalesced(update)
 	}
 	for _, appendEvent := range delta.Append {
 		if filterUser && appendEvent.Kind == EventMessage && appendEvent.Role == "user" {
 			continue
 		}
-		s.emit(appendEvent)
+		s.emitCoalesced(appendEvent)
 	}
 	if delta.ProviderSessionID != "" {
 		s.setProviderSessionID(delta.ProviderSessionID)
@@ -309,13 +363,64 @@ func (s *Session) setStatus(status string) {
 	if status == "" {
 		return
 	}
+	if status != StatusRunning {
+		s.flushCoalescer()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.status == status {
-		return
+	prev := s.status
+	changed := prev != status
+	if changed {
+		s.status = status
+		if prev == StatusRunning && status == StatusIdle && s.attentionReason == "" {
+			s.attentionReason = AttentionFinished
+		} else if status == StatusRunning && s.attentionReason != AttentionPermission {
+			s.attentionReason = ""
+		}
+		s.touchLocked()
 	}
-	s.status = status
+}
+
+func (s *Session) setQueuedPrompts(prompts []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.queuedPrompts = append([]string(nil), prompts...)
+	count := len(s.queuedPrompts)
+	s.hudQueued = &count
 	s.touchLocked()
+}
+
+func (s *Session) ackAttention() SessionView {
+	s.mu.Lock()
+	if s.attentionReason != "" && s.attentionReason != AttentionPermission {
+		s.attentionReason = ""
+		s.touchLocked()
+	}
+	view := s.viewLocked(true)
+	s.mu.Unlock()
+	return view
+}
+
+func (s *Session) setArchived(archived bool) SessionView {
+	s.mu.Lock()
+	if s.archived != archived {
+		s.archived = archived
+		if archived {
+			s.archivedAt = time.Now().UTC()
+		} else {
+			s.archivedAt = time.Time{}
+		}
+		s.touchLocked()
+	}
+	view := s.viewLocked(true)
+	s.mu.Unlock()
+	return view
+}
+
+func (s *Session) isArchived() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.archived
 }
 
 func (s *Session) setCommands(commands []SlashCommand) {
@@ -329,12 +434,18 @@ func (s *Session) setCommands(commands []SlashCommand) {
 }
 
 func (s *Session) setError(message string) {
+	s.flushCoalescer()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lastError == message {
+	changed := s.lastError != message
+	s.lastError = message
+	if message != "" && s.attentionReason != AttentionError {
+		s.attentionReason = AttentionError
+		changed = true
+	}
+	if !changed {
 		return
 	}
-	s.lastError = message
 	s.touchLocked()
 }
 
@@ -439,6 +550,34 @@ func (s *Session) patchConfig(patch ConfigPatch) (DriverConfig, error) {
 			}
 		}
 	}
+	if patch.SystemPrompt != nil {
+		prompt := trimSpace(*patch.SystemPrompt)
+		if prompt != s.systemPrompt {
+			s.systemPrompt = prompt
+			changed = true
+		}
+	}
+	if patch.Labels != nil {
+		if s.labels == nil {
+			s.labels = make(map[string]string, len(patch.Labels))
+		}
+		for k, v := range patch.Labels {
+			key := trimSpace(k)
+			if key == "" {
+				continue
+			}
+			val := trimSpace(v)
+			if val == "" {
+				if _, exists := s.labels[key]; exists {
+					delete(s.labels, key)
+					changed = true
+				}
+			} else if s.labels[key] != val {
+				s.labels[key] = val
+				changed = true
+			}
+		}
+	}
 	if changed {
 		s.touchLocked()
 	}
@@ -454,17 +593,41 @@ func validPermissionMode(mode string) bool {
 }
 
 func (s *Session) viewLocked(includeCommands bool) SessionView {
+	var labels map[string]string
+	if len(s.labels) > 0 {
+		labels = make(map[string]string, len(s.labels))
+		for k, v := range s.labels {
+			labels[k] = v
+		}
+	}
+	var queued []string
+	if len(s.queuedPrompts) > 0 {
+		queued = append([]string(nil), s.queuedPrompts...)
+	}
 	view := SessionView{
 		ID: s.id, Agent: s.agentID, Title: s.title, Cwd: s.cwd,
 		Status: s.status, Backend: string(s.backend), Model: s.model,
 		ReasoningEffort: s.reasoningEffort, PermissionMode: s.permissionMode,
-		ProviderSessionID: s.providerSessionID,
-		TmuxSession:       s.tmuxSession, TmuxPane: s.tmuxPane,
+		SystemPrompt:       s.systemPrompt,
+		ProviderSessionID:  s.providerSessionID,
+		TmuxSession:        s.tmuxSession, TmuxPane: s.tmuxPane,
 		Command: s.command, PID: s.pid, Attached: s.attached,
 		Managed: s.managed, SupportsImages: s.supportsImages,
-		HUD:    s.hudViewLocked(),
-		Cursor: s.cursor, CreatedAt: formatTime(s.createdAt),
-		UpdatedAt: formatTime(s.updatedAt), Error: s.lastError,
+		Archived:           s.archived,
+		ArchivedAt:         formatTime(s.archivedAt),
+		AttentionReason:    s.attentionReason,
+		Labels:             labels,
+		WorktreeBranch:     s.worktreeBranch,
+		MainRepoRoot:       s.mainRepoRoot,
+		OwnedWorktree:      s.ownedWorktree,
+		PendingPermissions: s.pendingPermissionsLocked(),
+		QueuedPrompts:      queued,
+		HUD:                s.hudViewLocked(),
+		Cursor:             s.cursor, CreatedAt: formatTime(s.createdAt),
+		UpdatedAt:         formatTime(s.updatedAt),
+		LastActivityAt:    formatTime(s.lastActivityAt),
+		LastUserMessageAt: formatTime(s.lastUserMessageAt),
+		Error:             s.lastError,
 	}
 	if includeCommands {
 		view.Commands = cloneCommands(s.commands)
@@ -650,8 +813,8 @@ func (s *Session) input(ctx context.Context, req InputRequest) error {
 		return NewError(409, "this session cannot be steered while running")
 	}
 
-	if backend == BackendRPC || backend == BackendStructured {
-		s.emit(Event{Kind: EventMessage, Role: "user", Text: text})
+	if backend == BackendRPC || backend == BackendStructured || backend == BackendACP {
+		s.emit(Event{Kind: EventMessage, Role: "user", Text: text, Images: req.Images})
 		if !busy {
 			s.setStatus(StatusRunning)
 		}
@@ -661,7 +824,7 @@ func (s *Session) input(ctx context.Context, req InputRequest) error {
 		s.setStatus(StatusRunning)
 	}
 
-	if err := driver.Send(ctx, InputRequest{Text: text, Submit: req.Submit, Mode: mode}); err != nil {
+	if err := driver.Send(ctx, InputRequest{Text: text, Submit: req.Submit, Mode: mode, Images: req.Images}); err != nil {
 		if !busy {
 			s.setStatus(StatusIdle)
 		}
@@ -751,11 +914,13 @@ func (s *Session) ensureDriverLocked(startNew bool) (Driver, error) {
 func (s *Session) abort(ctx context.Context) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	s.flushCoalescer()
 	s.mu.Lock()
 	if s.deleted || s.closed {
 		s.mu.Unlock()
 		return NewError(404, "session not found")
 	}
+	s.cancelAllPermissionsLocked("interrupted by user")
 	driver := s.driver
 	backend := s.backend
 	s.mu.Unlock()
@@ -773,6 +938,21 @@ func (s *Session) abort(ctx context.Context) error {
 		return nil
 	}
 	return driver.Abort(ctx)
+}
+
+func (s *Session) clearQueue() error {
+	s.mu.Lock()
+	if s.deleted || s.closed {
+		s.mu.Unlock()
+		return NewError(404, "session not found")
+	}
+	driver := s.driver
+	s.mu.Unlock()
+	if clearer, ok := driver.(QueueClearer); ok {
+		clearer.ClearQueue()
+	}
+	s.setQueuedPrompts(nil)
+	return nil
 }
 
 // sendKeys validates the whitelisted key deck and routes it. C-c/Escape
@@ -834,6 +1014,9 @@ func (s *Session) configure(patch ConfigPatch) (SessionView, error) {
 // close releases the driver and timers. kill also terminates backing tmux
 // sessions; shutdown keeps tmux panes alive so the next daemon can attach.
 func (s *Session) close(kill bool) {
+	if s.coalescer != nil {
+		s.coalescer.Close()
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -841,6 +1024,7 @@ func (s *Session) close(kill bool) {
 	}
 	s.closed = true
 	s.stopPersistTimerLocked()
+	s.cancelAllPermissionsLocked("session closed")
 	driver := s.driver
 	s.driver = nil
 	s.notifyLocked()
@@ -851,10 +1035,14 @@ func (s *Session) close(kill bool) {
 }
 
 func (s *Session) markDeleted() {
+	if s.coalescer != nil {
+		s.coalescer.Close()
+	}
 	s.mu.Lock()
 	s.deleted = true
 	s.closed = true
 	s.stopPersistTimerLocked()
+	s.cancelAllPermissionsLocked("session deleted")
 	driver := s.driver
 	s.driver = nil
 	s.notifyLocked()
@@ -897,11 +1085,17 @@ func sessionFromPersisted(mgr *Manager, snap persistedSession, spec AgentSpec) *
 		updatedAt = createdAt
 	}
 	status := view.Status
-	if status == StatusRunning {
-		// A turn cannot survive the daemon process; report idle so it can be
-		// resumed with the saved provider session id.
+	if status == StatusRunning || status == StatusWaiting {
+		// A turn or pending permission cannot survive the daemon process;
+		// report idle so it can be resumed with the saved provider session id.
 		status = StatusIdle
 	}
+	archivedAt, _ := time.Parse(time.RFC3339Nano, view.ArchivedAt)
+	lastActivityAt, _ := time.Parse(time.RFC3339Nano, view.LastActivityAt)
+	if lastActivityAt.IsZero() {
+		lastActivityAt = updatedAt
+	}
+	lastUserMessageAt, _ := time.Parse(time.RFC3339Nano, view.LastUserMessageAt)
 	backend := Backend(view.Backend)
 	if backend == "" {
 		backend = spec.DefaultBackend
@@ -909,22 +1103,43 @@ func sessionFromPersisted(mgr *Manager, snap persistedSession, spec AgentSpec) *
 			backend = BackendHook
 		}
 	}
+	var labels map[string]string
+	if len(view.Labels) > 0 {
+		labels = make(map[string]string, len(view.Labels))
+		for k, v := range view.Labels {
+			labels[k] = v
+		}
+	}
+	attentionReason := view.AttentionReason
+	if attentionReason == AttentionPermission {
+		attentionReason = ""
+	}
 	session := &Session{
 		mgr: mgr, spec: spec, id: view.ID,
 		agentID: firstNonEmpty(view.Agent, spec.ID), title: view.Title,
 		cwd: view.Cwd, status: status, backend: backend,
 		model: view.Model, reasoningEffort: view.ReasoningEffort,
 		permissionMode:    firstNonEmpty(view.PermissionMode, "standard"),
+		systemPrompt:      view.SystemPrompt,
 		providerSessionID: view.ProviderSessionID,
 		tmuxSession:       view.TmuxSession, tmuxPane: view.TmuxPane,
 		command: view.Command, pid: 0, attached: view.Attached,
 		managed: true, supportsImages: view.SupportsImages || spec.SupportsImages,
-		lastError: view.Error, createdAt: createdAt, updatedAt: updatedAt,
+		archived: view.Archived, archivedAt: archivedAt,
+		attentionReason: attentionReason,
+		labels:          labels,
+		worktreeBranch:  view.WorktreeBranch, mainRepoRoot: view.MainRepoRoot,
+		ownedWorktree: view.OwnedWorktree,
+		lastError:     view.Error, createdAt: createdAt, updatedAt: updatedAt,
+		lastActivityAt: lastActivityAt, lastUserMessageAt: lastUserMessageAt,
 		cursor: view.Cursor, revision: 0,
 		timeline: append([]Event(nil), snap.Events...),
 		stream:   append([]StreamEntry(nil), snap.Stream...),
 		commands: cloneCommands(snap.Commands),
 	}
+	session.coalescer = NewStreamCoalescer(DefaultCoalesceWindow, func(ev Event) {
+		session.emit(ev)
+	})
 	if len(session.commands) == 0 && len(view.Commands) > 0 {
 		session.commands = cloneCommands(view.Commands)
 	}

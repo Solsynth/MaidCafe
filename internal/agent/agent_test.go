@@ -458,7 +458,7 @@ func TestGitStatusAndDiff(t *testing.T) {
 		t.Fatal(err)
 	}
 	run("add", "a.txt")
-	run("commit", "-m", "initial")
+	run("-c", "commit.gpgsign=false", "commit", "-m", "initial")
 	if err := os.WriteFile(filepath.Join(cwd, "a.txt"), []byte("one\nthree\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -565,7 +565,7 @@ func pageCursor(t *testing.T, mgr *Manager, id string) uint64 {
 
 func ExampleHealth() {
 	fmt.Println(ModuleVersion)
-	// Output: 1
+	// Output: 2
 }
 
 func TestCapabilitiesProbeOpenCodeModelsAndVariants(t *testing.T) {
