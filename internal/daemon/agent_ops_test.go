@@ -173,3 +173,77 @@ func TestAgentRelayGRPCRoundTrip(t *testing.T) {
 		t.Fatalf("operation result = %#v", done)
 	}
 }
+
+func TestAgentOperationDaemonCapabilities(t *testing.T) {
+	rootDir := t.TempDir()
+	sampleFile := filepath.Join(rootDir, "hello.txt")
+	if err := os.WriteFile(sampleFile, []byte("hello maidcafe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	cfg := config.DaemonConfig{
+		ID:                "host-full",
+		Transport:         "http",
+		Listen:            "127.0.0.1:0",
+		MetricsSecret:     "secret",
+		RequestTimeout:    time.Second,
+		MetricsInterval:   time.Hour,
+		StreamInterval:    time.Second,
+		AuditPath:         auditPath,
+		Runtimes:          []string{"java"},
+		ProcessesLimit:    10,
+		ScriptTimeout:     time.Second,
+		MaxBodyBytes:      1024 * 1024,
+		MaxConcurrentRuns: 2,
+		Files: config.FilesConfig{
+			Enabled:    true,
+			AllowWrite: true,
+			Roots:      []config.FilesRootConfig{{Path: rootDir}},
+		},
+	}
+	app, err := NewApp(cfg, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+
+	// File roots & list & read work even when agent module is disabled.
+	rootsOut := app.executeAgentOperation(ctx, agentOperation{ID: "op-roots", Kind: "files.roots", Payload: json.RawMessage(`{}`)})
+	if rootsOut.Status != "completed" || !strings.Contains(rootsOut.ResultJSON, rootDir) {
+		t.Fatalf("files.roots = %#v", rootsOut)
+	}
+
+	listOut := app.executeAgentOperation(ctx, agentOperation{
+		ID: "op-list", Kind: "files.list",
+		Payload: json.RawMessage(`{"path":` + mustJSON(t, rootDir) + `}`),
+	})
+	if listOut.Status != "completed" || !strings.Contains(listOut.ResultJSON, "hello.txt") {
+		t.Fatalf("files.list = %#v", listOut)
+	}
+
+	// Metrics and health snapshots work via relay.
+	metricsOut := app.executeAgentOperation(ctx, agentOperation{ID: "op-metrics", Kind: "metrics.snapshot", Payload: json.RawMessage(`{}`)})
+	if metricsOut.Status != "completed" || !strings.Contains(metricsOut.ResultJSON, `"cpu_percent"`) {
+		t.Fatalf("metrics.snapshot = %#v", metricsOut)
+	}
+	healthOut := app.executeAgentOperation(ctx, agentOperation{ID: "op-health", Kind: "health.snapshot", Payload: json.RawMessage(`{}`)})
+	if healthOut.Status != "completed" || !strings.Contains(healthOut.ResultJSON, `"status"`) {
+		t.Fatalf("health.snapshot = %#v", healthOut)
+	}
+
+	// Tasks list works via relay.
+	tasksOut := app.executeAgentOperation(ctx, agentOperation{ID: "op-tasks", Kind: "tasks.list", Payload: json.RawMessage(`{"limit":5}`)})
+	if tasksOut.Status != "completed" || !strings.Contains(tasksOut.ResultJSON, `"tasks"`) {
+		t.Fatalf("tasks.list = %#v", tasksOut)
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
