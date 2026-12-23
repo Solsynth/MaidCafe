@@ -8,6 +8,9 @@ Type=simple
 User=maidcafe
 Group=maidcafe
 ExecStart=/usr/local/bin/maidcafe-daemon --config /etc/maidcafe/config.toml
+# Provides /run/maidcafe for daemon.socket (gRPC API used by mcc).
+RuntimeDirectory=maidcafe
+RuntimeDirectoryMode=0750
 # `systemctl reload` sends SIGHUP; the daemon re-reads its configuration and
 # fragments and swaps every reloadable component without a restart.
 ExecReload=/bin/kill -HUP $MAINPID

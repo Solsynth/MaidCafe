@@ -2,6 +2,10 @@
 id = "maidkit-host-01"
 transport = "http"
 listen = "127.0.0.1:8747"
+# Local Unix socket for the daemon gRPC API (used by the mcc CLI). Same-host
+# clients dial it directly; the HTTP listener also carries gRPC over h2c for
+# remote/Tailscale/SSH-tunnelled clients. Empty disables the socket.
+socket = "/run/maidcafe/daemon.sock"
 metricsSecret = "replace-with-local-metrics-secret"
 metricsHistoryPath = "/var/lib/maidcafe/metrics"
 metricsRetentionDays = 7

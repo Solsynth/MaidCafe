@@ -150,6 +150,18 @@ GET /health
   persistent JSON-RPC for omp/pi, one-shot structured JSONL for
   claude/codex/opencode, and tmux fallback. Off by default; see
   [Coding-agent module](#coding-agent-module).
+- gRPC API mirroring every existing HTTP endpoint: `maidcafe.daemon.v1.DaemonService`
+  (see [`proto/daemon.proto`](proto/daemon.proto)) is served both on the daemon's
+  HTTP listener (h2c, alongside Gin, so SSH forwards and Tailscale paths carry it)
+  and on a local Unix socket (`daemon.socket`, default
+  `/run/maidcafe/daemon.sock`). Authentication uses the same bearer credentials
+  as HTTP in gRPC metadata. Typed RPCs cover the control plane, snapshots, files,
+  agent and live streams; the `Invoke` RPC reaches every HTTP route. MaidKit
+  prefers this transport and falls back to HTTP for older daemons.
+- `mcc` (MaidCafe CLI): `mcc info` prints the daemon's loaded configuration
+  (effective values, fragments and active modules) with colors for humans or
+  `--json` for MaidKit, `mcc notify` sends a push notification through the
+  daemon and cloud, and `mcc health` checks the local daemon.
 - Opt-in privileged roots: a root declared `privileged = true` is written as
   root through the `maidkit-priv` helper, so a browser client can edit an nginx
   or Caddy configuration the daemon account cannot touch. The helper resolves a
@@ -181,6 +193,49 @@ per request. SSH authentication is the transport boundary for actions, so
 without webhook secrets. MaidKit's server detail page installs this mode and
 lets the user define those action presets.
 
+### gRPC API, local socket, and `mcc`
+
+`proto/daemon.proto` defines `maidcafe.daemon.v1.DaemonService`, a gRPC mirror
+of the daemon's HTTP API. Every route has a typed RPC (health, metrics,
+containers, tasks, compose, files, terminal, agent, notifications) and the
+generic `Invoke` method accepts any HTTP method/path/query/body for routes or
+future endpoints not yet wrapped. SSE feeds are server-streaming RPCs
+(`StreamEvents`, `AgentEventsStream`) and the terminal WebSocket is the
+bidirectional `Terminal` RPC using the same v1 frames.
+
+The service listens in two places:
+
+- the existing daemon HTTP listener on `daemon.listen`, multiplexed by
+  Content-Type as gRPC over HTTP/2 (h2c in plaintext, ALPN h2 over TLS), so
+  MaidKit sessions routed through SSH port forwards or Tailscale can use gRPC;
+- a same-machine Unix socket at `daemon.socket` (default
+  `/run/maidcafe/daemon.sock`, mode `0660`). The shipped systemd unit creates
+  `/run/maidcafe` with `RuntimeDirectory=maidcafe`. An unbindable socket is
+  logged and skipped so the daemon still starts in development.
+
+Both listeners require the usual `authorization: Bearer <secret>` gRPC metadata.
+The server performs the body-signature check for authenticated mutations and
+forwards module-specific credentials exactly as HTTP does.
+
+Build and use the CLI:
+
+```sh
+make build-mcc
+# human output (ANSI colors on a TTY; NO_COLOR disables them)
+bin/mcc info
+bin/mcc notify --title "Backup done" --body "Nightly backup completed"
+bin/mcc health
+# machine-readable output (used by MaidKit instead of reading config.toml over SSH)
+bin/mcc info --json
+```
+
+`mcc` discovers the socket, secret and config path from flags
+(`--socket`, `--secret`, `--config`), `MAIDCAFE_SOCKET`, `MAIDCAFE_SECRET`,
+`CONFIG_PATH`, and `/etc/maidcafe/config.toml`. `mcc info` asks the running
+daemon for its loaded state first and falls back to loading the config file
+when the daemon is stopped.
+
+### Optional cloud publishing from the daemon
 ### Optional cloud publishing from the daemon
 
 - Publishes metrics on every `metricsInterval` tick.
@@ -1536,6 +1591,7 @@ Useful Make targets:
 make build
 make build-cloud
 make build-daemon
+make build-mcc
 make test
 make tidy
 ```

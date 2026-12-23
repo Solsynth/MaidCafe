@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,6 +17,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
+	"google.golang.org/grpc"
 	"src.solsynth.dev/solsynth/maidcafe/internal/agent"
 	"src.solsynth.dev/solsynth/maidcafe/internal/config"
 )
@@ -74,7 +78,15 @@ type App struct {
 	server       *http.Server
 	listenerMu   sync.RWMutex
 	listener     net.Listener
-	logger       *slog.Logger
+	// router is the daemon's HTTP surface; the gRPC bridge reuses it so both
+	// transports share validation, module gating and response shapes.
+	router *gin.Engine
+	// grpcHTTP serves gRPC on the TCP listener via h2c; grpcSocket serves the
+	// same service on the local Unix socket.
+	grpcHTTP       *grpc.Server
+	grpcSocket     *grpc.Server
+	socketListener net.Listener
+	logger         *slog.Logger
 	// configPath is the TOML file the daemon was started with; empty means
 	// environment-only configuration (hot reload and the config API are
 	// disabled then).
@@ -325,9 +337,11 @@ func NewApp(cfg config.DaemonConfig, logger *slog.Logger) (*App, error) {
 		return app, nil
 	}
 	router := app.buildRouter()
+	app.router = router
+	app.grpcHTTP = newGRPCServer(app)
 	app.server = &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           router,
+		Handler:           h2c.NewHandler(multiplexGRPC(app.grpcHTTP, router), &http2.Server{}),
 		ReadHeaderTimeout: cfg.RequestTimeout,
 		ReadTimeout:       cfg.RequestTimeout,
 		// No WriteTimeout: responses are small JSON written after the handler
@@ -422,7 +436,47 @@ func (a *App) Start() error {
 			a.logger.Error("daemon server stopped", "error", err)
 		}
 	}()
+	a.startSocket()
 	return nil
+}
+
+// startSocket binds the local gRPC Unix socket when daemon.socket is set.
+// A socket that cannot be bound (for example a dev run without /run access)
+// is logged and skipped rather than taking down the HTTP endpoint; the daemon
+// stays fully usable over HTTP/TCP gRPC without it.
+func (a *App) startSocket() {
+	path := strings.TrimSpace(a.cfg.Socket)
+	if path == "" {
+		return
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			a.logger.Warn("grpc socket directory unavailable; continuing without local socket", "socket", path, "error", err)
+			return
+		}
+	}
+	if _, err := os.Lstat(path); err == nil {
+		_ = os.Remove(path)
+	}
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		a.logger.Warn("grpc socket listen failed; continuing without local socket", "socket", path, "error", err)
+		return
+	}
+	if err := os.Chmod(path, 0o660); err != nil {
+		a.logger.Warn("grpc socket chmod failed", "socket", path, "error", err)
+	}
+	server := newGRPCServer(a)
+	a.listenerMu.Lock()
+	a.socketListener = listener
+	a.grpcSocket = server
+	a.listenerMu.Unlock()
+	go func() {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			a.logger.Error("daemon grpc socket stopped", "socket", path, "error", err)
+		}
+	}()
+	a.logger.Info("daemon grpc socket listening", "socket", path)
 }
 
 func (a *App) ListenAddr() string {
@@ -580,6 +634,15 @@ func (a *App) Shutdown(ctx context.Context) error {
 	// any more, and whoever started it lost sight of it with the daemon.
 	if a.tasks != nil {
 		a.tasks.cancelAll()
+	}
+	if a.grpcHTTP != nil {
+		a.grpcHTTP.Stop()
+	}
+	if a.grpcSocket != nil {
+		a.grpcSocket.Stop()
+	}
+	if a.socketListener != nil {
+		_ = a.socketListener.Close()
 	}
 	if a.server == nil {
 		return nil

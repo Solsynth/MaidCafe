@@ -1,0 +1,412 @@
+syntax = "proto3";
+
+package maidcafe.daemon.v1;
+
+option go_package = "src.solsynth.dev/solsynth/maidcafe/internal/daemonpb;daemonpb";
+
+// DaemonService is the gRPC mirror of every daemon HTTP endpoint, plus typed
+// control-plane helpers used by the mcc CLI. It is served on the daemon's
+// HTTP listener (h2c, alongside Gin) and on the local Unix socket
+// (`daemon.socket`, default /run/maidcafe/daemon.sock).
+//
+// Authentication follows HTTP: the caller presents its daemon credential in
+// the `authorization: Bearer <secret>` gRPC metadata. Module-specific routes
+// accept their own module secret or the metrics secret, exactly as they do
+// over HTTP. The HTTP signature requirement is satisfied by the server for
+// authenticated gRPC mutations; webhook invocations still carry their own
+// `x-maidcafe-signature` metadata because the hook secret is the caller's.
+service DaemonService {
+  // ---------------------------------------------------------------------
+  // Generic gateway. Every HTTP route (including future ones) is reachable:
+  // method is GET/POST/PUT/PATCH/DELETE, path is the HTTP path, query holds
+  // decoded query parameters and body is the raw request body.
+  // ---------------------------------------------------------------------
+  rpc Invoke(ApiRequest) returns (ApiResponse);
+
+  // Core control plane.
+  rpc Health(Empty) returns (HealthResponse);
+  rpc Info(InfoRequest) returns (InfoResponse);
+  rpc GetConfig(Empty) returns (JsonResponse);
+  rpc PatchConfig(JsonBody) returns (JsonResponse);
+  rpc Notify(NotifyRequest) returns (JsonResponse);
+  rpc TestNotification(Empty) returns (JsonResponse);
+
+  // Metrics and host snapshots.
+  rpc Metrics(Empty) returns (JsonResponse);
+  rpc HealthReport(Empty) returns (JsonResponse);
+  rpc MetricsHistory(MetricsHistoryRequest) returns (JsonResponse);
+  rpc Containers(Empty) returns (JsonResponse);
+  rpc ContainerInspect(IdRequest) returns (JsonResponse);
+  rpc ContainerStats(IdRequest) returns (JsonResponse);
+  rpc ContainerLogs(ContainerLogsRequest) returns (JsonResponse);
+  rpc ContainerUpdateCheck(IdRequest) returns (JsonResponse);
+  rpc ContainerUpdates(Empty) returns (JsonResponse);
+  rpc Images(Empty) returns (JsonResponse);
+  rpc Processes(ProcessesRequest) returns (JsonResponse);
+  rpc Systemd(Empty) returns (JsonResponse);
+  rpc DatabaseMetrics(Empty) returns (JsonResponse);
+  rpc Runtimes(Empty) returns (JsonResponse);
+  rpc WatchedProcesses(Empty) returns (JsonResponse);
+  rpc AddWatchedProcess(WatchedProcessRequest) returns (JsonResponse);
+  rpc RemoveWatchedProcess(NameRequest) returns (JsonResponse);
+  rpc ProcessHistory(ProcessHistoryRequest) returns (JsonResponse);
+  rpc SelfUpdateStatus(Empty) returns (JsonResponse);
+
+  // Actions, webhooks, native operations and managed tasks.
+  rpc InvokeAction(ActionRequest) returns (JsonResponse);
+  rpc InvokeWebhook(ActionRequest) returns (JsonResponse);
+  rpc ContainerAction(ContainerActionRequest) returns (JsonResponse);
+  rpc KillProcess(KillProcessRequest) returns (JsonResponse);
+  rpc SystemdAction(SystemdActionRequest) returns (JsonResponse);
+  rpc PackageAction(PackageActionRequest) returns (JsonResponse);
+  rpc FirewallAction(FirewallActionRequest) returns (JsonResponse);
+  rpc ComposeAction(ComposeActionRequest) returns (JsonResponse);
+  rpc ListTasks(Empty) returns (JsonResponse);
+  rpc GetTask(GetTaskRequest) returns (JsonResponse);
+  rpc CancelTask(IdRequest) returns (JsonResponse);
+  rpc ComposeStacks(Empty) returns (JsonResponse);
+  rpc ScanComposeStacks(JsonBody) returns (JsonResponse);
+  rpc RemoveComposeStack(ProjectRequest) returns (JsonResponse);
+  rpc ListAudit(LimitRequest) returns (JsonResponse);
+  rpc ClearAudit(Empty) returns (JsonResponse);
+
+  // File API.
+  rpc FileRoots(Empty) returns (JsonResponse);
+  rpc FileList(PathRequest) returns (JsonResponse);
+  rpc FileStat(FileStatRequest) returns (JsonResponse);
+  rpc FileRead(JsonBody) returns (JsonResponse);
+  rpc FileContent(FileContentRequest) returns (FileContentResponse);
+  rpc FileWriteContent(FileWriteContentRequest) returns (JsonResponse);
+  rpc FileWrite(JsonBody) returns (JsonResponse);
+  rpc FileMkdir(JsonBody) returns (JsonResponse);
+  rpc FileMove(JsonBody) returns (JsonResponse);
+  rpc FileCopy(JsonBody) returns (JsonResponse);
+  rpc FileDelete(JsonBody) returns (JsonResponse);
+
+  // Terminal API. The bidi stream replaces the `/api/v1/terminal` WebSocket;
+  // client/server frames follow the same v1 protocol (binary input/output and
+  // JSON text control frames).
+  rpc Terminal(stream TerminalClientMessage) returns (stream TerminalServerMessage);
+  rpc TerminalSessions(TerminalSessionsRequest) returns (JsonResponse);
+  rpc KillTerminalSession(KillTerminalSessionRequest) returns (JsonResponse);
+
+  // Agent API (`/api/v1/agent`).
+  rpc AgentHealth(Empty) returns (JsonResponse);
+  rpc AgentCapabilities(AgentCapabilitiesRequest) returns (JsonResponse);
+  rpc AgentPermissions(Empty) returns (JsonResponse);
+  rpc AgentSessions(AgentSessionsRequest) returns (JsonResponse);
+  rpc AgentStart(JsonBody) returns (JsonResponse);
+  rpc AgentSessionGet(IdRequest) returns (JsonResponse);
+  rpc AgentSessionDelete(IdRequest) returns (JsonResponse);
+  rpc AgentArchive(IdRequest) returns (JsonResponse);
+  rpc AgentUnarchive(IdRequest) returns (JsonResponse);
+  rpc AgentAck(IdRequest) returns (JsonResponse);
+  rpc AgentQueueClear(IdRequest) returns (JsonResponse);
+  rpc AgentPermissionRespond(AgentPermissionRequest) returns (JsonResponse);
+  rpc AgentEvents(AgentEventsRequest) returns (JsonResponse);
+  rpc AgentEventsStream(AgentEventsStreamRequest) returns (stream StreamEvent);
+  rpc AgentInput(AgentBodyRequest) returns (JsonResponse);
+  rpc AgentKeys(AgentBodyRequest) returns (JsonResponse);
+  rpc AgentAbort(IdRequest) returns (JsonResponse);
+  rpc AgentConfig(AgentBodyRequest) returns (JsonResponse);
+  rpc AgentCommands(IdRequest) returns (JsonResponse);
+  rpc AgentFsList(AgentFsListRequest) returns (JsonResponse);
+  rpc AgentFsComplete(AgentFsCompleteRequest) returns (JsonResponse);
+  rpc AgentComplete(AgentCompleteRequest) returns (JsonResponse);
+  rpc AgentPreview(AgentPreviewRequest) returns (JsonResponse);
+  rpc AgentUpload(AgentBodyRequest) returns (JsonResponse);
+  rpc AgentGitStatus(IdRequest) returns (JsonResponse);
+  rpc AgentGitDiff(AgentGitDiffRequest) returns (JsonResponse);
+  rpc AgentHooks(JsonBody) returns (JsonResponse);
+
+  // Live host event stream (replacement for the `/api/v1/stream` SSE feed).
+  rpc StreamEvents(StreamEventsRequest) returns (stream StreamEvent);
+}
+
+message Empty {}
+
+message ApiRequest {
+  // GET, POST, PUT, PATCH or DELETE.
+  string method = 1;
+  // HTTP path, without query parameters.
+  string path = 2;
+  map<string, string> query = 3;
+  bytes body = 4;
+  string content_type = 5;
+  // Sets X-MaidCafe-Invoked-By for actions and native operations.
+  string invoked_by = 6;
+  // Extra request headers (e.g. x-maidcafe-signature for webhooks).
+  map<string, string> headers = 7;
+}
+
+message ApiResponse {
+  int32 status = 1;
+  bytes body = 2;
+  map<string, string> headers = 3;
+}
+
+message JsonResponse {
+  int32 status = 1;
+  bytes json = 2;
+  map<string, string> headers = 3;
+}
+
+message JsonBody {
+  bytes json = 1;
+}
+
+message HealthResponse {
+  bool ok = 1;
+  string mode = 2;
+  string id = 3;
+  string version = 4;
+  string transport = 5;
+}
+
+message InfoRequest {}
+
+// InfoResponse.json is the loaded-config document produced by
+// internal/daemoninfo: effective configuration, raw config and fragment
+// files, scripts, active modules and socket path. Used by mcc info and by
+// MaidKit instead of reading /etc/maidcafe/config.toml over SSH.
+message InfoResponse {
+  bytes json = 1;
+}
+
+message MetricsHistoryRequest {
+  string from = 1;
+  string to = 2;
+  string before = 3;
+  string limit = 4;
+}
+
+message IdRequest {
+  string id = 1;
+}
+
+message NameRequest {
+  string name = 1;
+}
+
+message ProjectRequest {
+  string project = 1;
+}
+
+message PathRequest {
+  string path = 1;
+}
+
+message LimitRequest {
+  string limit = 1;
+}
+
+message ContainerLogsRequest {
+  string id = 1;
+  string source = 2;
+  string lines = 3;
+}
+
+message ProcessesRequest {
+  string limit = 1;
+}
+
+message WatchedProcessRequest {
+  string name = 1;
+}
+
+message ProcessHistoryRequest {
+  string name = 1;
+  string from = 2;
+  string to = 3;
+  string limit = 4;
+}
+
+message NotifyRequest {
+  string kind = 1;
+  string title = 2;
+  string subtitle = 3;
+  string body = 4;
+  bytes metadata_json = 5;
+}
+
+message ActionRequest {
+  string name = 1;
+  bytes body = 2;
+  string invoked_by = 3;
+  // Webhook HMAC-SHA256 over body keyed by the hook's own secret. Required for
+  // InvokeWebhook (the daemon cannot sign with a secret it only knows as a
+  // verifier); ignored for the signed action routes.
+  string signature = 4;
+}
+
+message ContainerActionRequest {
+  string id = 1;
+  string action = 2;
+  bytes json = 3;
+  string invoked_by = 4;
+}
+
+message KillProcessRequest {
+  int32 pid = 1;
+  bytes json = 2;
+  string invoked_by = 3;
+}
+
+message SystemdActionRequest {
+  string unit = 1;
+  string action = 2;
+  bytes json = 3;
+  string invoked_by = 4;
+}
+
+message PackageActionRequest {
+  string action = 1;
+  bytes json = 2;
+  string invoked_by = 3;
+}
+
+message FirewallActionRequest {
+  string action = 1;
+  bytes json = 2;
+  string invoked_by = 3;
+}
+
+message ComposeActionRequest {
+  string project = 1;
+  string action = 2;
+  bytes json = 3;
+  string invoked_by = 4;
+}
+
+message GetTaskRequest {
+  string id = 1;
+  string since = 2;
+}
+
+message FileStatRequest {
+  string path = 1;
+  optional bool follow = 2;
+}
+
+message FileContentRequest {
+  string path = 1;
+  string offset = 2;
+  string limit = 3;
+}
+
+message FileContentResponse {
+  bytes content = 1;
+  int64 size = 2;
+}
+
+message FileWriteContentRequest {
+  string path = 1;
+  bytes content = 2;
+}
+
+message TerminalSessionsRequest {
+  string user = 1;
+}
+
+message KillTerminalSessionRequest {
+  string name = 1;
+  string user = 2;
+}
+
+message TerminalOpen {
+  string shell = 1;
+  string user = 2;
+  string tmux = 3;
+  int32 cols = 4;
+  int32 rows = 5;
+}
+
+message TerminalResize {
+  int32 cols = 1;
+  int32 rows = 2;
+}
+
+message TerminalClientMessage {
+  oneof frame {
+    TerminalOpen open = 1;
+    bytes input = 2;
+    TerminalResize resize = 3;
+  }
+}
+
+message TerminalServerMessage {
+  oneof frame {
+    bytes output = 1;
+    string text = 2;
+  }
+}
+
+message AgentCapabilitiesRequest {
+  string agent = 1;
+  string cwd = 2;
+  string refresh = 3;
+}
+
+message AgentSessionsRequest {
+  string include_archived = 1;
+}
+
+message AgentPermissionRequest {
+  string id = 1;
+  string request_id = 2;
+  bytes json = 3;
+}
+
+message AgentEventsRequest {
+  string id = 1;
+  string since = 2;
+  string wait = 3;
+}
+
+message AgentEventsStreamRequest {
+  string id = 1;
+  string since = 2;
+}
+
+message AgentBodyRequest {
+  string id = 1;
+  bytes json = 2;
+}
+
+message AgentFsListRequest {
+  string path = 1;
+  string limit = 2;
+}
+
+message AgentFsCompleteRequest {
+  string cwd = 1;
+  string path = 2;
+  string limit = 3;
+}
+
+message AgentCompleteRequest {
+  string id = 1;
+  string path = 2;
+  string limit = 3;
+}
+
+message AgentPreviewRequest {
+  string id = 1;
+  string path = 2;
+}
+
+message AgentGitDiffRequest {
+  string id = 1;
+  string path = 2;
+  string untracked = 3;
+}
+
+message StreamEventsRequest {
+  repeated string events = 1;
+  string processes_limit = 2;
+}
+
+message StreamEvent {
+  string event = 1;
+  bytes data = 2;
+}

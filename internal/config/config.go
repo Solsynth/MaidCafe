@@ -211,11 +211,15 @@ type EventbusConfig struct {
 const hostIDPath = "/etc/maidcafe/host-id"
 
 type DaemonConfig struct {
-	ID                   string `mapstructure:"id"`
-	HostID               string `mapstructure:"hostId"`
-	Version              string `mapstructure:"version"`
-	Transport            string `mapstructure:"transport"`
-	Listen               string `mapstructure:"listen"`
+	ID        string `mapstructure:"id"`
+	HostID    string `mapstructure:"hostId"`
+	Version   string `mapstructure:"version"`
+	Transport string `mapstructure:"transport"`
+	Listen    string `mapstructure:"listen"`
+	// Socket is the Unix-domain socket the daemon's gRPC API listens on, for
+	// same-machine clients such as the mcc CLI. Empty disables the socket.
+	// Restart-required, like Listen.
+	Socket               string `mapstructure:"socket"`
 	MetricsSecret        string `mapstructure:"metricsSecret"`
 	MetricsHistoryPath   string `mapstructure:"metricsHistoryPath"`
 	MetricsRetentionDays int    `mapstructure:"metricsRetentionDays"`
@@ -1195,6 +1199,7 @@ func Load(configPath string) (*Config, error) {
 	viper.SetDefault("ring.useTLS", false)
 	viper.SetDefault("daemon.transport", "http")
 	viper.SetDefault("daemon.listen", "127.0.0.1:8747")
+	viper.SetDefault("daemon.socket", "/run/maidcafe/daemon.sock")
 	viper.SetDefault("daemon.metricsSecret", "")
 	viper.SetDefault("daemon.metricsHistoryPath", "/var/lib/maidcafe/metrics")
 	viper.SetDefault("daemon.metricsRetentionDays", 7)
@@ -1592,7 +1597,7 @@ func applyEnvAliases() {
 		"CLOUD_DAEMON_DISCONNECT_AFTER": "cloud.daemonDisconnectAfter", "CLOUD_DAEMON_DISCONNECT_NOTIFICATION_COOLDOWN": "cloud.daemonDisconnectNotificationCooldown", "CLOUD_ALARM_CHECK_INTERVAL": "cloud.alarmCheckInterval",
 		"WEB_DIST_PATH": "web.distPath", "HANDOFF_BASE_URL": "handoff.baseUrl", "HANDOFF_CLIENT_ID": "handoff.clientId",
 		"HANDOFF_CLIENT_SECRET": "handoff.clientSecret", "HANDOFF_COOKIE_DOMAIN": "handoff.cookieDomain", "HANDOFF_COOKIE_SECURE": "handoff.cookieSecure",
-		"DAEMON_ID": "daemon.id", "DAEMON_TRANSPORT": "daemon.transport", "DAEMON_LISTEN": "daemon.listen",
+		"DAEMON_ID": "daemon.id", "DAEMON_TRANSPORT": "daemon.transport", "DAEMON_LISTEN": "daemon.listen", "DAEMON_SOCKET": "daemon.socket",
 		"DAEMON_METRICS_SECRET":          "daemon.metricsSecret",
 		"DAEMON_METRICS_HISTORY_PATH":    "daemon.metricsHistoryPath",
 		"DAEMON_METRICS_RETENTION_DAYS":  "daemon.metricsRetentionDays",
@@ -1763,9 +1768,17 @@ func (c *Config) ValidateDaemon() error {
 		if err := validateListen(c.Daemon.Listen); err != nil {
 			return fmt.Errorf("daemon.listen: %w", err)
 		}
+		if socket := strings.TrimSpace(c.Daemon.Socket); socket != "" {
+			if !filepath.IsAbs(socket) || filepath.Clean(socket) != socket {
+				return fmt.Errorf("daemon.socket must be an absolute, clean path")
+			}
+		}
 		if strings.TrimSpace(c.Daemon.MetricsSecret) == "" {
 			return fmt.Errorf("daemon.metricsSecret is required for http transport")
 		}
+	}
+	if socket := strings.TrimSpace(c.Daemon.Socket); socket != "" && (!filepath.IsAbs(socket) || filepath.Clean(socket) != socket) {
+		return fmt.Errorf("daemon.socket must be an absolute, clean path")
 	}
 	if c.Daemon.MetricsInterval <= 0 {
 		return fmt.Errorf("daemon.metricsInterval must be positive")

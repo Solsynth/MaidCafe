@@ -110,12 +110,13 @@ jobs:
           binary="maidcafe-daemon${{ matrix.extension }}"
           archive="maidcafe-daemon-${{ matrix.platform }}-${{ matrix.architecture }}.tar.gz"
           go build -trimpath -ldflags='-s -w' -o "dist/$binary" ./cmd/daemon
-          # The privileged file helper ships next to the daemon, but only on
-          # platforms that have sudo and a root account to elevate to.
+          # The privileged file helper and the mcc CLI ship next to the
+          # daemon on platforms that have Unix sockets and sudo.
           extra=""
           if [ -z "${{ matrix.extension }}" ]; then
             go build -trimpath -ldflags='-s -w' -o "dist/maidkit-priv" ./cmd/maidkit-priv
-            extra="maidkit-priv"
+            go build -trimpath -ldflags='-s -w' -o "dist/mcc" ./cmd/mcc
+            extra="maidkit-priv mcc"
           fi
           tar -C dist -czf "$archive" "$binary" $extra
 
@@ -164,12 +165,13 @@ jobs:
           binary=maidcafe-daemon
           archive="maidcafe-daemon-${{ matrix.platform }}-${{ matrix.architecture }}.tar.gz"
           go build -trimpath -ldflags='-s -w' -o "dist/$binary" ./cmd/daemon
-          # The privileged file helper ships next to the daemon, but only on
-          # platforms that have sudo and a root account to elevate to.
+          # The privileged file helper and the mcc CLI ship next to the
+          # daemon on platforms that have Unix sockets and sudo.
           extra=""
           if [ -z "${{ matrix.extension }}" ]; then
             go build -trimpath -ldflags='-s -w' -o "dist/maidkit-priv" ./cmd/maidkit-priv
-            extra="maidkit-priv"
+            go build -trimpath -ldflags='-s -w' -o "dist/mcc" ./cmd/mcc
+            extra="maidkit-priv mcc"
           fi
           tar -C dist -czf "$archive" "$binary" $extra
 

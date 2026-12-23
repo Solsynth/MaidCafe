@@ -1,6 +1,6 @@
-.PHONY: build build-cloud build-daemon build-priv run-cloud run-daemon test tidy web web-dev
+.PHONY: build build-cloud build-daemon build-mcc build-priv run-cloud run-daemon test tidy web web-dev
 
-build: build-cloud build-daemon build-priv
+build: build-cloud build-daemon build-mcc build-priv
 
 # The console is built separately: it needs Bun, while the Go targets do not.
 # The cloud serves internal/cloud/web/dist at the same path the built image
@@ -16,6 +16,9 @@ build-cloud:
 
 build-daemon:
 	go build -o bin/maidcafe-daemon ./cmd/daemon
+
+build-mcc:
+	go build -o bin/mcc ./cmd/mcc
 
 # The privileged file helper. It is installed under /usr/local/libexec and
 # reached through a NOPASSWD sudoers rule; `make build-priv` alone grants
