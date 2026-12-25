@@ -293,14 +293,18 @@ func TestPackageOpWithoutAManagerSaysSo(t *testing.T) {
 // The unfired family is not reached: routing packages does not route systemd,
 // and each switch only affects its own operations.
 func TestRoutingIsPerFamily(t *testing.T) {
+	// PATH is narrowed so the fallback cannot pick a firewall installed on the
+	// test host: running `ufw --force enable` here would change the machine the
+	// tests run on, not the behavior under test.
+	t.Setenv("PATH", t.TempDir())
 	helper, argvLog := standInHelper(t)
 	runner := hostOpsRunner(t, config.PrivConfig{Helper: helper, Packages: true})
 	// A firewall op is not routed, and this host has no firewall.
 	_, _, requestErr := runner.dispatch(
 		context.Background(), "firewall.enable", opParams{}, "http", "tester",
 	)
-	if requestErr == nil {
-		t.Fatal("a firewall op ran with only the package switch set")
+	if requestErr == nil || !strings.Contains(requestErr.message, "no supported firewall") {
+		t.Fatalf("firewall op with only the package switch set: request error = %v", requestErr)
 	}
 	if _, err := os.Stat(argvLog); err == nil {
 		t.Fatalf("the helper was reached for an unrouted family: %s", readArgvLog(t, argvLog))
