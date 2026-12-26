@@ -20,7 +20,6 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
-	"src.solsynth.dev/solsynth/maidcafe/internal/agent"
 	"src.solsynth.dev/solsynth/maidcafe/internal/config"
 )
 
@@ -52,13 +51,9 @@ type App struct {
 	jobs            *jobRunner
 	terminal        *terminalManager
 	terminalRelay   *terminalRelay
-	// agent is the coding-agent session module (`maidagent`): discovery of
-	// agent CLIs running in tmux, their captured output and input, and the
-	// file helpers the GUI needs.
-	agent *agentManager
-	// agentMgr runs provider-neutral structured/RPC/tmux sessions with
-	// persisted history and normalized event streams.
-	agentMgr *agent.Manager
+	// paseoBridge owns the local WebSocket bridge from the PaseoMaid plugin so
+	// Persona can drive coding subagents natively through Paseo.
+	paseoBridge *paseoBridge
 	// agentRelay connects to the cloud's agent-operation relay (gRPC stream
 	// with HTTPS polling fallback).
 	agentRelay *agentRelay
@@ -253,9 +248,9 @@ func NewApp(cfg config.DaemonConfig, logger *slog.Logger) (*App, error) {
 	if modules.Allows(config.ModuleTerminal) {
 		terminal = newTerminalManager(logger, audit)
 	}
-	var agentMgr *agent.Manager
+	var pBridge *paseoBridge
 	if modules.Allows(config.ModuleAgent) {
-		agentMgr = agent.NewManager(cfg.Agent, logger)
+		pBridge = newPaseoBridge(logger)
 	}
 
 	app := &App{
@@ -281,7 +276,7 @@ func NewApp(cfg config.DaemonConfig, logger *slog.Logger) (*App, error) {
 		watched:         watchedStore,
 		jobs:            jobs,
 		terminal:        terminal,
-		agentMgr:        agentMgr,
+		paseoBridge:     pBridge,
 		priv:            priv,
 		stateVersion:    appliedVersion,
 		logger:          logger,
@@ -291,9 +286,6 @@ func NewApp(cfg config.DaemonConfig, logger *slog.Logger) (*App, error) {
 	}
 	app.rt.Store(newReloadableConfig(cfg))
 	if modules.Allows(config.ModuleAgent) {
-		app.agent = newAgentManager(func() config.AgentConfig {
-			return app.rt.Load().agent
-		}, logger)
 		app.agentOps = make(map[string]context.CancelFunc)
 		app.agentRelay = newAgentRelay(app)
 	}
@@ -618,11 +610,8 @@ func (a *App) Shutdown(ctx context.Context) error {
 	if a.terminal != nil {
 		a.terminal.CloseAll()
 	}
-	if a.agent != nil {
-		a.agent.CloseAll()
-	}
-	if a.agentMgr != nil {
-		a.agentMgr.Close()
+	if a.paseoBridge != nil {
+		a.paseoBridge.CloseAll()
 	}
 	a.agentOpsMu.Lock()
 	for _, cancel := range a.agentOps {

@@ -75,7 +75,7 @@ func (a *App) buildRouter() *gin.Engine {
 		router.DELETE("/api/v1/terminal/sessions/:name", a.handleTerminalSessionKill)
 	}
 	if a.hasModule(config.ModuleAgent) {
-		a.mountAgentRoutes(router)
+		a.mountPaseoRoutes(router)
 	}
 	if a.hasModule(config.ModuleContainers) {
 		router.GET("/api/v1/containers", authorizeMetrics, a.handleContainerSnapshot)

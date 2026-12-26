@@ -34,14 +34,14 @@ func TestAgentOperationQueueAndLegacyHTTPRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	op, err := svc.EnqueueAgentOperation(ctx, "account-a", "ws-a", daemon.ID, "once", []byte(`{"agent":"opencode","prompt":"hi"}`), 30)
+	op, err := svc.EnqueueAgentOperation(ctx, "account-a", "ws-a", daemon.ID, "paseo.agents.create", []byte(`{"provider":"codex/gpt-5.4","prompt":"hi"}`), 30)
 	if err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
 	if op.Status != "pending" {
 		t.Fatalf("status = %q, want pending", op.Status)
 	}
-	if _, err := svc.EnqueueAgentOperation(ctx, "account-b", "ws-a", daemon.ID, "once", nil, 30); !errors.Is(err, ErrForbidden) {
+	if _, err := svc.EnqueueAgentOperation(ctx, "account-b", "ws-a", daemon.ID, "paseo.agents.create", nil, 30); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("other account enqueue error = %v, want forbidden", err)
 	}
 	if _, err := svc.EnqueueAgentOperation(ctx, "account-a", "ws-a", daemon.ID, "bogus", nil, 30); err == nil {
@@ -71,7 +71,7 @@ func TestAgentOperationQueueAndLegacyHTTPRelay(t *testing.T) {
 		t.Fatalf("late result overwrote terminal row: %#v", after)
 	}
 
-	cancelOp, err := svc.EnqueueAgentOperation(ctx, "account-a", "ws-a", daemon.ID, "events", []byte(`{"session_id":"s1"}`), 30)
+	cancelOp, err := svc.EnqueueAgentOperation(ctx, "account-a", "ws-a", daemon.ID, "paseo.events.poll", []byte(`{"since":0}`), 30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestPublicDaemonGRPCStream(t *testing.T) {
 		t.Fatalf("hello ack = %#v, err %v", first, err)
 	}
 
-	op, err := svc.EnqueueAgentOperation(ctx, "account-a", "ws-a", daemon.ID, "once", []byte(`{"agent":"opencode","prompt":"hi"}`), 30)
+	op, err := svc.EnqueueAgentOperation(ctx, "account-a", "ws-a", daemon.ID, "paseo.agents.create", []byte(`{"provider":"codex/gpt-5.4","prompt":"hi"}`), 30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestPublicDaemonGRPCStream(t *testing.T) {
 		}
 		request = msg.GetOperation()
 	}
-	if request == nil || request.GetOperationId() != op.ID || request.GetKind() != "once" {
+	if request == nil || request.GetOperationId() != op.ID || request.GetKind() != "paseo.agents.create" {
 		t.Fatalf("operation request = %#v", request)
 	}
 	if err := stream.Send(&relaypb.DaemonMessage{
@@ -279,7 +279,7 @@ func TestInternalWorkstationGRPCMTLS(t *testing.T) {
 	client := relaypb.NewWorkstationServiceClient(conn)
 	op, err := client.EnqueueOperation(ctx, &relaypb.EnqueueOperationRequest{
 		AccountId: "account-a", WorkspaceId: "ws-a", DaemonId: daemon.ID,
-		Kind: "list", PayloadJson: `{}`, TimeoutSeconds: 30,
+		Kind: "paseo.agents.list", PayloadJson: `{}`, TimeoutSeconds: 30,
 	})
 	if err != nil {
 		t.Fatalf("enqueue via mTLS: %v", err)

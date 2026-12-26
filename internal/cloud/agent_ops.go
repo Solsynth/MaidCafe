@@ -28,15 +28,23 @@ const (
 )
 
 var agentOperationKinds = map[string]bool{
-	// Coding agent / subagent operations
-	"once":               true,
-	"spawn":              true,
-	"send":               true,
-	"events":             true,
-	"list":               true,
-	"close":              true,
-	"agent.capabilities": true,
-	"agent.abort":        true,
+	// Paseo subagent operations (bridged via PaseoMaid plugin)
+	"paseo.bridge.status":       true,
+	"paseo.status":              true,
+	"paseo.providers":           true,
+	"paseo.workspaces.list":     true,
+	"paseo.workspaces.create":   true,
+	"paseo.workspaces.archive":  true,
+	"paseo.agents.list":         true,
+	"paseo.agents.create":       true,
+	"paseo.agents.send":         true,
+	"paseo.agents.status":       true,
+	"paseo.agents.activity":     true,
+	"paseo.agents.cancel":       true,
+	"paseo.agents.archive":      true,
+	"paseo.permissions.list":    true,
+	"paseo.permissions.respond": true,
+	"paseo.events.poll":         true,
 
 	// File operations (confined to configured daemon file roots)
 	"files.roots":  true,

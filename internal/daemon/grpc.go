@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -836,85 +835,8 @@ func parseSSEFrameBytes(frame []byte) (string, []byte) {
 	return event, data
 }
 
-func (s *grpcDaemonService) AgentEventsStream(req *daemonpb.AgentEventsStreamRequest, stream daemonpb.DaemonService_AgentEventsStreamServer) error {
-	ctx := stream.Context()
-	rt := s.app.rt.Load()
-	expected := agentExpectedSecret(rt.agent, rt.terminal, s.app.cfg.MetricsSecret)
-	if err := s.requireSecret(ctx, expected); err != nil {
-		return err
-	}
-	if !s.app.hasModule(config.ModuleAgent) || s.app.agent == nil {
-		return status.Error(codes.NotFound, "agent module disabled")
-	}
-	if !rt.agent.Enabled {
-		return status.Error(codes.PermissionDenied, "agent module disabled")
-	}
-	id := strings.TrimSpace(req.GetId())
-	if id == "" {
-		return status.Error(codes.InvalidArgument, "session id is required")
-	}
-	var since uint64
-	if raw := strings.TrimSpace(req.GetSince()); raw != "" {
-		parsed, err := strconv.ParseUint(raw, 10, 64)
-		if err != nil {
-			return status.Error(codes.InvalidArgument, "since must be a non-negative integer")
-		}
-		since = parsed
-	}
-	own := false
-	if _, found := s.app.ownSession(id); found {
-		own = true
-	} else {
-		view, err := s.app.agent.resolveSession(ctx, rt.agent, id)
-		if err != nil {
-			return status.Error(codes.NotFound, err.Error())
-		}
-		s.app.agent.ensureCapture(ctx, rt.agent, view)
-		s.app.agent.ensureWatcher(view)
-	}
-	if err := stream.Send(&daemonpb.StreamEvent{Event: "hello", Data: []byte(`{"stream":"agent-events","version":1}`)}); err != nil {
-		return err
-	}
-	cursor := since
-	const wait = 10 * time.Second
-	for {
-		if err := ctx.Err(); err != nil {
-			return status.FromContextError(err).Err()
-		}
-		var payload map[string]any
-		if own {
-			page, err := s.app.agentMgr.Events(ctx, id, cursor, wait)
-			if err != nil {
-				data, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
-				_ = stream.Send(&daemonpb.StreamEvent{Event: "error", Data: data})
-				return nil
-			}
-			cursor = page.Cursor
-			payload = map[string]any{
-				"ok": true, "cursor": page.Cursor, "events": page.Events,
-				"state": page.State, "commands": page.Commands,
-			}
-		} else {
-			events, next := s.app.agent.events(ctx, id, int64(cursor), wait)
-			if ctx.Err() != nil {
-				return status.FromContextError(ctx.Err()).Err()
-			}
-			if next > 0 {
-				cursor = uint64(next)
-			}
-			if events == nil {
-				events = []agentEvent{}
-			}
-			payload = map[string]any{"ok": true, "cursor": cursor, "events": events}
-		}
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return status.Errorf(codes.Internal, "encode events: %v", err)
-		}
-		if err := stream.Send(&daemonpb.StreamEvent{Event: "events", Data: data}); err != nil {
-			return err
-		}
-	}
+func (s *grpcDaemonService) AgentEventsStream(_ *daemonpb.AgentEventsStreamRequest, _ daemonpb.DaemonService_AgentEventsStreamServer) error {
+	return status.Error(codes.Unimplemented, "built-in MaidCafe agent was replaced by PaseoMaid; use paseo.* operations over the Paseo bridge")
 }
 
 // effectiveDaemonConfig overlays the live reloadable snapshot on the startup

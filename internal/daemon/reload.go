@@ -187,9 +187,6 @@ func (a *App) applyReload(cfg config.DaemonConfig) {
 		}
 	}
 	a.rt.Store(rt)
-	if a.agentMgr != nil {
-		a.agentMgr.UpdatePolicy(rt.agent)
-	}
 	a.logger.Info("configuration reloaded",
 		"actions", len(cfg.Actions), "alarms", len(cfg.Alarms), "jobs", len(cfg.Jobs),
 		"runtimes", len(cfg.Runtimes), "cloud_url", cfg.CloudURL,

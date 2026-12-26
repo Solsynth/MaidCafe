@@ -199,7 +199,7 @@ func (r *agentRelay) runGRPC(ctx context.Context) error {
 		ProtocolVersion: 1,
 		Message: &relaypb.DaemonMessage_Hello{Hello: &relaypb.DaemonHello{
 			DaemonId:     strings.TrimSpace(r.cfg.ID),
-			Capabilities: []string{"agent"},
+			Capabilities: []string{"agent", "paseo"},
 			Version:      strings.TrimSpace(r.cfg.Version),
 		}},
 	}); err != nil {

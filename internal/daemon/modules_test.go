@@ -34,7 +34,7 @@ func TestDaemonModuleSelectionGatesResourcesAndRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if app.metrics == nil || app.containers != nil || app.agent != nil || app.agentMgr != nil ||
+	if app.metrics == nil || app.containers != nil || app.paseoBridge != nil ||
 		app.terminal != nil || app.ops != nil || app.jobs != nil || app.priv != nil ||
 		app.logs != nil || app.audit != nil || app.selfUpdate != nil || app.updateCheck != nil ||
 		app.relay != nil || app.agentRelay != nil || app.hub != nil {
@@ -70,7 +70,7 @@ func TestDaemonModuleSelectionGatesResourcesAndRoutes(t *testing.T) {
 		"/api/v1/stream",
 		"/api/v1/containers",
 		"/api/v1/systemd",
-		"/api/v1/agent/health",
+		"/api/v1/paseo/status",
 		"/api/v1/terminal/sessions",
 		"/api/v1/files/roots",
 		"/api/v1/audit",
@@ -101,7 +101,7 @@ func TestDaemonModuleSelectionCanRunOnlyAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	if app.metrics != nil || app.containers != nil || app.terminal != nil || app.ops != nil ||
-		app.agent == nil || app.agentMgr == nil || app.hub != nil {
+		app.paseoBridge == nil || app.hub != nil {
 		t.Fatalf("unexpected components for agent-only daemon: %+v", app)
 	}
 	if err := app.Start(); err != nil {
@@ -111,7 +111,7 @@ func TestDaemonModuleSelectionCanRunOnlyAgent(t *testing.T) {
 	defer cancel()
 	defer app.Shutdown(ctx)
 	base := "http://" + app.ListenAddr()
-	req, err := http.NewRequest(http.MethodGet, base+"/api/v1/agent/health", nil)
+	req, err := http.NewRequest(http.MethodGet, base+"/api/v1/paseo/status", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
