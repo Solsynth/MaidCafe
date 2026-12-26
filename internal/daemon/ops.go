@@ -36,11 +36,6 @@ import (
 // under the shipped systemd unit's NoNewPrivileges that retry is inert, so
 // such ops fail with a clear error and MaidKit falls back to SSH.
 
-// slowOpTimeout bounds the native operations that are slow by nature — compose
-// pulls and recreates, and image pulls. The daemon-wide scriptTimeout stays
-// the default for everything else.
-const slowOpTimeout = 5 * time.Minute
-
 // Native op validation patterns, kept identical to the MaidKit client so both
 // channels accept exactly the same targets.
 var (
@@ -262,6 +257,7 @@ type nativeOpRunner struct {
 	executor      *WebhookExecutor
 	runtimes      func(ctx context.Context) map[string]string
 	scriptTimeout atomic.Int64 // nanoseconds
+	slowOpTimeout atomic.Int64 // nanoseconds; 0 selects config.DefaultSlowOpTimeout
 	publisher     *atomic.Pointer[CloudPublisher]
 	// priv is how an operation reaches root, when it may. Nil means the
 	// pre-helper behavior (a direct call, then a blanket `sudo -n`).
@@ -339,6 +335,32 @@ func (r *nativeOpRunner) composeDirectory(project, directory string) (string, []
 // SetScriptTimeout updates the daemon-wide op timeout (hot reload).
 func (r *nativeOpRunner) SetScriptTimeout(timeout time.Duration) {
 	r.scriptTimeout.Store(int64(timeout))
+}
+
+// SetSlowOpTimeout updates the minimum deadline for image-pulling operations
+// (hot reload). Zero selects the built-in default.
+func (r *nativeOpRunner) SetSlowOpTimeout(timeout time.Duration) {
+	r.slowOpTimeout.Store(int64(timeout))
+}
+
+// effectiveTimeout returns the deadline for an operation. A zero ScriptTimeout
+// disables the deadline entirely, including for slow operations. [slow]
+// operations get at least SlowOpTimeout (default 30m) because pulling a large
+// image can outlast any ordinary command, and killing the run mid-pull leaves
+// a stack half updated.
+func (r *nativeOpRunner) effectiveTimeout(slow bool) time.Duration {
+	timeout := time.Duration(r.scriptTimeout.Load())
+	if timeout <= 0 || !slow {
+		return timeout
+	}
+	floor := time.Duration(r.slowOpTimeout.Load())
+	if floor <= 0 {
+		floor = config.DefaultSlowOpTimeout
+	}
+	if timeout < floor {
+		timeout = floor
+	}
+	return timeout
 }
 
 // SetPrivilegedPolicy records how native operations may reach root. Called at
@@ -473,7 +495,7 @@ func (r *nativeOpRunner) planNativeOp(
 	// pull, then recreate) appends its stages here and leaves attempts empty.
 	var stages []opStage
 	targetLabel := ""
-	timeout := time.Duration(r.scriptTimeout.Load())
+	timeout := r.effectiveTimeout(false)
 	bad := func(message string) (nativeOpPlan, *requestError) {
 		return nativeOpPlan{}, &requestError{status: http.StatusBadRequest, message: message}
 	}
@@ -490,9 +512,7 @@ func (r *nativeOpRunner) planNativeOp(
 			return bad("invalid container reference")
 		}
 		targetLabel = params.target
-		if timeout < slowOpTimeout {
-			timeout = slowOpTimeout
-		}
+		timeout = r.effectiveTimeout(true)
 		resolved, err := resolveOpContainer(ctx, r.runtimes(ctx), params.target)
 		if err != nil {
 			return failed(err)
@@ -699,9 +719,7 @@ func (r *nativeOpRunner) planNativeOp(
 			return bad("invalid compose project")
 		}
 		targetLabel = params.target
-		if timeout < slowOpTimeout {
-			timeout = slowOpTimeout
-		}
+		timeout = r.effectiveTimeout(true)
 		directory, files, err := r.composeDirectory(params.target, params.directory)
 		if err != nil {
 			return bad(err.Error())
@@ -1648,8 +1666,8 @@ func (r *nativeOpRunner) acquireSlot() bool {
 
 func (r *nativeOpRunner) releaseSlot() { <-r.executor.slots }
 
-// runContext bounds a run. A zero timeout disables the deadline; the slow
-// operations keep their explicit bound so they never run unbounded.
+// runContext bounds a run. A zero timeout disables the deadline; slow
+// operations get their extended floor in [nativeOpRunner.effectiveTimeout].
 func (r *nativeOpRunner) runContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if timeout <= 0 {
 		return context.WithCancel(parent)

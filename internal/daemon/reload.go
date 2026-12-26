@@ -27,6 +27,7 @@ type reloadableConfig struct {
 	watchedProcesses     []string
 	processesLimit       int
 	scriptTimeout        time.Duration
+	slowOpTimeout        time.Duration
 	maxBodyBytes         int64
 	maxConcurrentRuns    int
 	cloudURL             string
@@ -75,6 +76,7 @@ func newReloadableConfig(cfg config.DaemonConfig) *reloadableConfig {
 		watchedProcesses:     cfg.WatchedProcesses,
 		processesLimit:       cfg.ProcessesLimit,
 		scriptTimeout:        cfg.ScriptTimeout,
+		slowOpTimeout:        cfg.SlowOpTimeout,
 		maxBodyBytes:         cfg.MaxBodyBytes,
 		maxConcurrentRuns:    cfg.MaxConcurrentRuns,
 		cloudURL:             cfg.CloudURL,
@@ -148,6 +150,7 @@ func (a *App) applyReload(cfg config.DaemonConfig) {
 	a.executor.SetMaxConcurrentRuns(cfg.MaxConcurrentRuns)
 	if a.ops != nil {
 		a.ops.SetScriptTimeout(cfg.ScriptTimeout)
+		a.ops.SetSlowOpTimeout(cfg.SlowOpTimeout)
 		// The privileged-helper policy is reloadable, so an operator can route
 		// systemd actions through the helper, or stop doing so, without a restart.
 		if a.priv != nil {

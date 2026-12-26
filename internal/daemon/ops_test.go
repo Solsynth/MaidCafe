@@ -109,6 +109,35 @@ func newTestOpsRunner(t *testing.T, runtimes map[string]string) *nativeOpRunner 
 	return runner
 }
 
+func TestNativeOpTimeoutBudget(t *testing.T) {
+	// The slow-operation floor only lengthens the daemon-wide script timeout:
+	// a larger scriptTimeout wins, zero still disables the deadline, and a
+	// configured floor replaces the default.
+	cases := []struct {
+		name          string
+		scriptTimeout time.Duration
+		slowOpTimeout time.Duration
+		slow          bool
+		want          time.Duration
+	}{
+		{"fast op keeps script timeout", 30 * time.Second, time.Minute, false, 30 * time.Second},
+		{"slow op gets default floor", 30 * time.Second, 0, true, config.DefaultSlowOpTimeout},
+		{"slow op honors configured floor", 30 * time.Second, 45 * time.Minute, true, 45 * time.Minute},
+		{"longer script timeout wins", 2 * time.Hour, 45 * time.Minute, true, 2 * time.Hour},
+		{"zero script timeout disables deadline", 0, 45 * time.Minute, true, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &nativeOpRunner{}
+			runner.SetScriptTimeout(tc.scriptTimeout)
+			runner.SetSlowOpTimeout(tc.slowOpTimeout)
+			if got := runner.effectiveTimeout(tc.slow); got != tc.want {
+				t.Fatalf("effectiveTimeout(%v) = %v, want %v", tc.slow, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNativeOpValidation(t *testing.T) {
 	runner := newTestOpsRunner(t, nil)
 	ctx := context.Background()

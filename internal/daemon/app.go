@@ -167,6 +167,7 @@ func NewApp(cfg config.DaemonConfig, logger *slog.Logger) (*App, error) {
 			tasks:     tasks,
 		}
 		ops.SetScriptTimeout(cfg.ScriptTimeout)
+		ops.SetSlowOpTimeout(cfg.SlowOpTimeout)
 		if priv != nil {
 			ops.SetPrivilegedPolicy(cfg.Priv, priv)
 		}

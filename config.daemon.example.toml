@@ -92,6 +92,12 @@ requestTimeout = "10s"
 # pull may take arbitrarily long). An unbounded run holds a concurrency slot
 # and blocks later relayed invocations while it runs.
 scriptTimeout = "30s"
+# Minimum deadline for image-pulling native operations (`container.pull`,
+# `container.update`, compose pull/recreate/update). A large image can take
+# longer than any ordinary command, and killing the run mid-pull leaves a stack
+# half updated. This is a floor, never a cap: a larger scriptTimeout wins, and a
+# zero scriptTimeout disables the deadline entirely. 0 selects the default (30m).
+slowOpTimeout = "30m"
 maxBodyBytes = 65536
 maxConcurrentRuns = 4
 

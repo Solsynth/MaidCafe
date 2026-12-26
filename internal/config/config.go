@@ -338,8 +338,16 @@ type DaemonConfig struct {
 	// the deadline entirely: commands run until they complete (slow deploys,
 	// long pulls). A run with no deadline still holds a concurrency slot and
 	// blocks later relayed invocations while it runs.
+	//
+	// SlowOpTimeout raises that bound for native operations that pull images
+	// (`container.pull`, `container.update` and the compose actions): a large
+	// image can outlast any ordinary command, and killing the run mid-pull
+	// leaves a stack half updated. It is a floor, never a cap: a longer
+	// ScriptTimeout wins, and a zero ScriptTimeout still disables the
+	// deadline entirely. 0 selects the built-in default (30m).
 	RequestTimeout    time.Duration    `mapstructure:"requestTimeout"`
 	ScriptTimeout     time.Duration    `mapstructure:"scriptTimeout"`
+	SlowOpTimeout     time.Duration    `mapstructure:"slowOpTimeout"`
 	MaxBodyBytes      int64            `mapstructure:"maxBodyBytes"`
 	MaxConcurrentRuns int              `mapstructure:"maxConcurrentRuns"`
 	Webhooks          []WebhookConfig  `mapstructure:"webhooks"`
@@ -1132,6 +1140,10 @@ func validatePriv(cfg PrivConfig, files FilesConfig) error {
 	return nil
 }
 
+// DefaultSlowOpTimeout is the minimum deadline native image-pulling operations
+// get when daemon.slowOpTimeout is unset or zero.
+const DefaultSlowOpTimeout = 30 * time.Minute
+
 // NativeOpNames lists the built-in operations the daemon executes natively
 // (container lifecycle and image updates, process kill, systemd unit actions,
 // compose project actions, package operations, firewall rules). These slugs are
@@ -1244,6 +1256,7 @@ func Load(configPath string) (*Config, error) {
 	viper.SetDefault("cloud.daemonDisconnectNotificationCooldown", 30*time.Minute)
 	viper.SetDefault("cloud.alarmCheckInterval", time.Minute)
 	viper.SetDefault("daemon.scriptTimeout", 30*time.Second)
+	viper.SetDefault("daemon.slowOpTimeout", DefaultSlowOpTimeout)
 	viper.SetDefault("daemon.maxBodyBytes", int64(65536))
 	viper.SetDefault("daemon.maxConcurrentRuns", 4)
 	viper.SetDefault("daemon.files.enabled", false)
@@ -1618,7 +1631,7 @@ func applyEnvAliases() {
 		"DAEMON_CONTAINERS_INTERVAL": "daemon.containersInterval", "DAEMON_IMAGES_INTERVAL": "daemon.imagesInterval", "DAEMON_PROCESSES_INTERVAL": "daemon.processesInterval",
 		"DAEMON_SYSTEMD_INTERVAL": "daemon.systemdInterval", "DAEMON_DATABASE_METRICS_INTERVAL": "daemon.databaseMetricsInterval", "DAEMON_PROCESSES_LIMIT": "daemon.processesLimit",
 		"DAEMON_REQUEST_TIMEOUT": "daemon.requestTimeout",
-		"DAEMON_SCRIPT_TIMEOUT":  "daemon.scriptTimeout", "DAEMON_MAX_BODY_BYTES": "daemon.maxBodyBytes",
+		"DAEMON_SCRIPT_TIMEOUT":  "daemon.scriptTimeout", "DAEMON_SLOW_OP_TIMEOUT": "daemon.slowOpTimeout", "DAEMON_MAX_BODY_BYTES": "daemon.maxBodyBytes",
 		"DAEMON_MAX_CONCURRENT_RUNS":          "daemon.maxConcurrentRuns",
 		"DAEMON_AUTO_UPDATE_ENABLED":          "daemon.autoUpdate.enabled",
 		"DAEMON_AUTO_UPDATE_CHANNEL":          "daemon.autoUpdate.channel",
@@ -1841,6 +1854,9 @@ func (c *Config) ValidateDaemon() error {
 	}
 	if c.Daemon.ScriptTimeout < 0 {
 		return fmt.Errorf("daemon.scriptTimeout must not be negative (0 disables the run deadline)")
+	}
+	if c.Daemon.SlowOpTimeout < 0 {
+		return fmt.Errorf("daemon.slowOpTimeout must not be negative (0 uses the default)")
 	}
 	if c.Daemon.MaxBodyBytes <= 0 {
 		return fmt.Errorf("daemon.maxBodyBytes must be positive")

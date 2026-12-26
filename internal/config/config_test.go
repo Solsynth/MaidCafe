@@ -1530,6 +1530,9 @@ metricsSecret = "metrics-secret"
 		defaults.Daemon.Agent.HistoryDir != AgentDefaultHistoryDir {
 		t.Fatalf("unexpected agent defaults: %#v", defaults.Daemon.Agent)
 	}
+	if defaults.Daemon.SlowOpTimeout != DefaultSlowOpTimeout {
+		t.Fatalf("slowOpTimeout default = %v, want %v", defaults.Daemon.SlowOpTimeout, DefaultSlowOpTimeout)
+	}
 	if err := defaults.ValidateDaemon(); err != nil {
 		t.Fatal(err)
 	}

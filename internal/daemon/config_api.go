@@ -157,6 +157,7 @@ var patchableDaemonKeys = map[string]patchRule{
 	"updateCheckInterval":     patchDurationRule,
 	"logsUploadInterval":      patchDurationRule,
 	"scriptTimeout":           patchDurationRule,
+	"slowOpTimeout":           patchDurationRule,
 	"processesLimit":          patchIntRule(1, 500),
 	"maxBodyBytes":            patchIntRule(1, 1<<30),
 	"maxConcurrentRuns":       patchIntRule(1, 256),
@@ -233,6 +234,7 @@ type redactedConfigView struct {
 	UpdateCheckInterval  string   `json:"update_check_interval"`
 	ProcessesLimit       int      `json:"processes_limit"`
 	ScriptTimeout        string   `json:"script_timeout"`
+	SlowOpTimeout        string   `json:"slow_op_timeout"`
 	MaxBodyBytes         int64    `json:"max_body_bytes"`
 	MaxConcurrentRuns    int      `json:"max_concurrent_runs"`
 	Runtimes             []string `json:"runtimes"`
@@ -280,6 +282,7 @@ func newRedactedConfigView(cfg config.DaemonConfig) redactedConfigView {
 		UpdateCheckInterval:  cfg.UpdateCheckInterval.String(),
 		ProcessesLimit:       cfg.ProcessesLimit,
 		ScriptTimeout:        cfg.ScriptTimeout.String(),
+		SlowOpTimeout:        cfg.SlowOpTimeout.String(),
 		MaxBodyBytes:         cfg.MaxBodyBytes,
 		MaxConcurrentRuns:    cfg.MaxConcurrentRuns,
 		Runtimes:             cfg.Runtimes,

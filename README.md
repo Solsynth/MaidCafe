@@ -1155,7 +1155,9 @@ configuration the same way the container's creation did.
   directory from the registry unless the caller sends one.
 
 Both run under the executor's concurrency slot and audit trail like every other
-native op, with a 5 minute bound (a pull is slow by nature), so they are also
+native op, with a slow-operation deadline (`daemon.slowOpTimeout`, default
+30 minutes) so a large image has time to land; a larger `daemon.scriptTimeout`
+wins, and `scriptTimeout = 0` disables the deadline entirely. They are also
 available as scheduled jobs and through the cloud relay:
 `name: container.update` with `{"id": "web"}` in the body.
 
@@ -1186,9 +1188,11 @@ sooner. Those five answer `202` with a **task** instead of holding the request:
 
 - The run belongs to the **daemon**, not to the connection that asked for it: a
   client that disconnects mid-pull no longer aborts the operation halfway
-  through. What stops it is `POST /api/v1/tasks/:id/cancel`, the 5 minute bound
-  it has always had, or the daemon shutting down (which cancels everything still
-  running, since a task is the daemon's work and not the client's).
+  through. What stops it is `POST /api/v1/tasks/:id/cancel`, the slow-operation
+  deadline (`daemon.slowOpTimeout`, default 30 minutes; a larger
+  `daemon.scriptTimeout` wins, and `scriptTimeout = 0` disables it), or the
+  daemon shutting down (which cancels everything still running, since a task is
+  the daemon's work and not the client's).
 - `GET /api/v1/tasks/:id` returns the task with the output written since
   `?since=<bytes>`: a client tracks the byte count it has shown and asks for
   what came after it. Output is retained as a 32 KiB tail, so a client that has
@@ -1424,7 +1428,7 @@ restarts the process; see below.
 `GET /api/v1/config` returns the merged configuration with secrets redacted
 (metrics/cloud secrets and webhook secrets are never exposed) plus the
 fragment contents. `PATCH /api/v1/config` patches a safe subset of `[daemon]`
-keys — intervals, `processesLimit`, `scriptTimeout`, `maxBodyBytes`,
+keys — intervals, `processesLimit`, `scriptTimeout`, `slowOpTimeout`, `maxBodyBytes`,
 `maxConcurrentRuns`, `runtimes`, `watchedProcesses`, `cloudUrl`,
 `cloudSecret` — into `config.toml` (preserving every other line verbatim),
 then hot-reloads; a failed reload restores the previous file. Unsupported or

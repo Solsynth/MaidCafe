@@ -206,6 +206,7 @@ func printInfo(pal palette, doc *daemoninfo.Document) {
 	fmt.Println(pal.field("max body bytes", intValue(loaded, "maxBodyBytes")))
 	fmt.Println(pal.field("max concurrent", intValue(loaded, "maxConcurrentRuns")))
 	fmt.Println(pal.field("script timeout", durationValue(loaded, "scriptTimeout")))
+	fmt.Println(pal.field("slow op timeout", durationValue(loaded, "slowOpTimeout")))
 	fmt.Println(pal.field("request timeout", durationValue(loaded, "requestTimeout")))
 	fmt.Println()
 

@@ -856,6 +856,7 @@ func (a *App) effectiveDaemonConfig() config.DaemonConfig {
 	cfg.WatchedProcesses = rt.watchedProcesses
 	cfg.ProcessesLimit = rt.processesLimit
 	cfg.ScriptTimeout = rt.scriptTimeout
+	cfg.SlowOpTimeout = rt.slowOpTimeout
 	cfg.MaxBodyBytes = rt.maxBodyBytes
 	cfg.MaxConcurrentRuns = rt.maxConcurrentRuns
 	cfg.CloudURL = rt.cloudURL
