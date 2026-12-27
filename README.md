@@ -235,6 +235,15 @@ bin/mcc info --json
 daemon for its loaded state first and falls back to loading the config file
 when the daemon is stopped.
 
+The socket directory and `config.toml` are restricted to the `maidcafe` group
+(`0750` and `0640`/`0660`). Local users that run `mcc` — including the user
+running the Paseo daemon for PaseoMaid's `mcc info --json` auto-discovery — must
+belong to that group (`sudo usermod -aG maidcafe <user>`) and start a new login
+session or restart the calling service so the supplementary group is picked up.
+MaidKit-managed installs add the installing account to the group and apply a
+POSIX ACL to the config and socket so already-running processes gain access
+without a restart.
+
 ### Optional cloud publishing from the daemon
 ### Optional cloud publishing from the daemon
 
